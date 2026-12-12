@@ -1627,28 +1627,28 @@ class NroShopWorkflowTest extends TestCase
         return [$seller,$a,$buyer,$order,$job];
     }
 
-    public function test_admin_refund_requires_closed_session_and_explicit_partial_amount_and_replays_once(): void
+    public function test_admin_refund_only_blocks_active_trade_allows_partial_and_replays_once(): void
     {
         [$seller,$a,$buyer,$order,$job]=$this->controlsFixture();
         $admin=User::factory()->create(); $admin->assignRole('admin');
         $refundUrl='/admin/nro-shop/orders/'.$order.'/refund';
         $body=['amount'=>90,'note'=>'Đã kiểm tra TXT: chỉ giao một món.'];
-        $this->actingAs($admin,'web')->postJson($refundUrl,$body)->assertUnprocessable();
         $seller->givePermissionTo('item-orders.reconcile');
         $this->actingAs($seller,'web')->postJson($refundUrl,$body)->assertForbidden();
         $url='/app/nro-worker/jobs/'.$job['id']; $lease=['leaseToken'=>$job['leaseToken']];
         $this->withToken($this->token)->postJson($url.'/ready',[...$lease,'characterId'=>10,'name'=>'bot','mapId'=>5,'zone'=>7,'recipientName'=>'khach'])->assertOk();
         $this->postJson($url.'/begin-round',$lease)->assertOk();
+        $this->actingAs($admin,'web')->postJson($refundUrl,$body)->assertUnprocessable();
         $lines=DB::table('item_order_items')->where('order_id',$order)->orderBy('id')->get()->values()->map(fn($i,$n)=>['id'=>$i->id,'delivered'=>$n===0?1:0])->all();
         $this->postJson($url.'/progress',[...$lease,'items'=>$lines])->assertOk();
         $this->postJson($url.'/complete',[...$lease,'outcome'=>'review'])->assertOk()->assertJsonPath('retrySafe',true);
         $this->actingAs($admin,'web')->postJson($refundUrl,['amount'=>201,'note'=>$body['note']])->assertUnprocessable();
-        $this->postJson($refundUrl,$body)->assertUnprocessable();
-        $this->postJson($refundUrl,['amount'=>200,'note'=>$body['note']])->assertUnprocessable();
-        $this->assertEquals(800,$buyer->fresh()->balance); $this->assertEquals(0,$seller->fresh()->balance);
+        $this->postJson($refundUrl,$body)->assertOk();
+        $this->postJson($refundUrl,$body)->assertOk();
+        $this->assertEquals(890,$buyer->fresh()->balance); $this->assertEquals(0,$seller->fresh()->balance);
         $this->assertEquals(1,DB::table('item_order_items')->where('order_id',$order)->sum('delivered'));
-        $this->assertEquals(1,DB::table('nro_inventory_items')->where('account_id',$a->id)->sum('reserved'));
-        $this->assertDatabaseMissing('item_orders',['id'=>$order,'status'=>'refunded']);
+        $this->assertEquals(0,DB::table('nro_inventory_items')->where('account_id',$a->id)->sum('reserved'));
+        $this->assertDatabaseHas('item_orders',['id'=>$order,'status'=>'refunded']);
     }
 
     public function test_verified_progress_recovers_after_lease_expiry_without_double_delivery_or_credit(): void
@@ -1793,7 +1793,7 @@ class NroShopWorkflowTest extends TestCase
         $this->travelBack();
     }
 
-    public function test_stock_check_blocks_receiving_and_refund_and_does_not_starve_behind_queued_deliveries(): void
+    public function test_stock_check_blocks_receiving_but_admin_can_refund_after_claim(): void
     {
         [$seller,$a,$buyer,$order,$job]=$this->controlsFixture(); $seller->givePermissionTo('item-orders.view');
         $this->postJson('/app/nro-worker/jobs/'.$job['id'].'/complete',['leaseToken'=>$job['leaseToken'],'outcome'=>'failed'])->assertOk();
@@ -1804,10 +1804,10 @@ class NroShopWorkflowTest extends TestCase
         $id=$this->actingAs($admin,'web')->postJson('/admin/nro-shop/orders/'.$order.'/stock-check',['confirmedStopped'=>true])->assertOk()->json('check.id');
         try { app(\App\Services\NroReceivingService::class)->start($buyer,$order,['mode'=>'manual','recipientName'=>'khach','requestKey'=>(string)Str::uuid()]); $this->fail('Must wait for stock check'); }
         catch(\Illuminate\Validation\ValidationException $e) { $this->assertStringContainsString('kiểm tra tồn kho',$e->getMessage()); }
-        $this->postJson('/admin/nro-shop/orders/'.$order.'/refund',['amount'=>200,'note'=>'Đang kiểm tra tồn kho.'])->assertUnprocessable();
         $scan=$this->withToken($this->token)->postJson('/app/nro-worker/claim',['protocolVersion'=>3,'types'=>['snapshot','delivery']])->assertOk()->json('data');
         $this->assertSame($id,$scan['id']); $this->assertSame('snapshot',$scan['type']);
-        $this->assertEquals(800,$buyer->fresh()->balance);
+        $this->postJson('/admin/nro-shop/orders/'.$order.'/refund',['amount'=>200,'note'=>'Đang kiểm tra tồn kho.'])->assertOk();
+        $this->assertEquals(1000,$buyer->fresh()->balance);
         $this->travelBack();
     }
 

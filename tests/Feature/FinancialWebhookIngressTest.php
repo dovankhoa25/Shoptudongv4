@@ -16,7 +16,7 @@ class FinancialWebhookIngressTest extends TestCase
     public static function deniedRequests(): array
     {
         $cases = [];
-        foreach (['/api/charge/callback', '/api/webhook/sepay'] as $path) {
+        foreach (['/api/webhook/sepay'] as $path) {
             foreach (['203.0.113.25', '2001:db8::25', '127.0.0.1', 'invalid', ''] as $peer) {
                 $cases[$path.' peer '.$peer] = [$path, $peer];
             }
@@ -76,7 +76,7 @@ class FinancialWebhookIngressTest extends TestCase
     {
         config(['financial_webhook_ingress.allowed_peer_networks' => []]);
         $this->withServerVariables(['REMOTE_ADDR' => '173.245.48.5'])
-            ->postJson('/api/charge/callback', [])->assertForbidden();
+            ->postJson('/api/webhook/sepay', [])->assertForbidden();
     }
 
     public function test_a_signed_storefront_header_cannot_bypass_the_connection_peer_check(): void
@@ -86,9 +86,9 @@ class FinancialWebhookIngressTest extends TestCase
         $time = (string) time();
         $body = '{}';
         $signature = hash_hmac('sha256', implode("\n", [
-            'POST', '/api/charge/callback', $time, '173.245.48.5', 'test-agent', hash('sha256', $body),
+            'POST', '/api/webhook/sepay', $time, '173.245.48.5', 'test-agent', hash('sha256', $body),
         ]), $secret);
-        $this->call('POST', '/api/charge/callback', [], [], [], [
+        $this->call('POST', '/api/webhook/sepay', [], [], [], [
             'REMOTE_ADDR' => '203.0.113.25', 'CONTENT_TYPE' => 'application/json',
             'HTTP_X_SHOP_CLIENT_IP' => '173.245.48.5', 'HTTP_X_SHOP_CLIENT_AGENT' => 'test-agent',
             'HTTP_X_SHOP_CLIENT_TIME' => $time, 'HTTP_X_SHOP_CLIENT_SIGNATURE' => $signature,
@@ -98,21 +98,22 @@ class FinancialWebhookIngressTest extends TestCase
     public function test_original_peer_can_be_read_from_a_server_variable_when_the_host_rewrites_remote_addr(): void
     {
         config(['financial_webhook_ingress.peer_server_key' => 'REALIP_REMOTE_ADDR']);
+        config(['services.sepay.webhook_key' => 'test-sepay-key']);
         $this->mock(FrontendClientRegistry::class)->shouldReceive('allowedOrigins')->once()->andReturn([]);
         $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.25', 'REALIP_REMOTE_ADDR' => '173.245.48.5'])
-            ->postJson('/api/charge/callback', [])->assertUnprocessable();
+            ->postJson('/api/webhook/sepay', [])->assertUnauthorized();
     }
 
     public function test_an_http_header_is_never_accepted_as_the_original_connection_address(): void
     {
         config(['financial_webhook_ingress.peer_server_key' => 'HTTP_CF_CONNECTING_IP']);
         $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.25'])
-            ->postJson('/api/charge/callback', [], ['CF-Connecting-IP' => '173.245.48.5'])->assertForbidden();
+            ->postJson('/api/webhook/sepay', [], ['CF-Connecting-IP' => '173.245.48.5'])->assertForbidden();
     }
 
     public function test_other_routes_are_not_subject_to_this_allowlist(): void
     {
-        foreach (['/api/webhook/gpmpay', '/api/servers', '/login'] as $path) {
+        foreach (['/api/charge/callback', '/api/recharge/card', '/api/charge', '/api/webhook/gpmpay', '/api/servers', '/login'] as $path) {
             $request = Request::create($path, 'POST', [], [], [], ['REMOTE_ADDR' => '203.0.113.25']);
             $response = app(RestrictFinancialWebhookIngress::class)->handle($request, fn () => response()->noContent());
             $this->assertSame(204, $response->getStatusCode());

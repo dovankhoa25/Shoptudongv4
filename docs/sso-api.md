@@ -98,6 +98,32 @@ Content-Type: application/json
 ```
 
 Direct login is rejected unless the request origin matches the client policy.
+
+## Browser sessions for the three storefronts
+
+`123nick.com`, `shophhp.net` and `vanghhp.vn` send JSON requests directly to
+`NEXT_PUBLIC_API_BASE_URL` with `credentials: 'include'`. Set
+`NEXT_PUBLIC_SSO_CLIENT_ID` to the public first-party client ID configured
+for that site's exact origin. Next.js also reads the existing `SSO_CLIENT_ID`
+as a build-time fallback.
+
+| POST endpoint | JSON fields in addition to `client_id` |
+| --- | --- |
+| `/api/auth/browser/login` | `login`, `password` |
+| `/api/auth/browser/register` | The existing registration fields |
+| `/api/auth/browser/google`, `/api/auth/browser/facebook` | The existing provider access token |
+| `/api/auth/browser/refresh`, `/api/auth/browser/logout` | None |
+
+The API sets and rotates a host-only `HttpOnly` refresh cookie scoped to
+`/api/auth/browser`. Over HTTPS it uses `Secure; SameSite=None; Partitioned`.
+The JSON response supplies the access token for bearer-authenticated API calls.
+For local HTTP development, use the same hostname on both URLs, such as
+`localhost`. When serving the API from another site, the browser must support
+partitioned cookies or otherwise permit the cookie.
+
+Deploy Laravel's browser routes before deploying the three frontend builds.
+Each storefront's existing Next.js refresh cookie belongs to the storefront
+host. Users need to sign in again when their old access token expires.
 Do not enable direct login for third-party websites.
 
 ## First-party API routes

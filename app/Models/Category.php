@@ -22,6 +22,7 @@ class Category extends Model implements HasMedia
         'is_public',
         'status',
         'sort_order',
+        'auto_capture_type', 'auto_server_game_id', 'auto_server_id', 'auto_server_index',
     ];
 
     public function getSlugOptions(): SlugOptions

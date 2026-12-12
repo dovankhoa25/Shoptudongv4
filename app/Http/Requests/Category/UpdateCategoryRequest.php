@@ -31,6 +31,10 @@ class UpdateCategoryRequest extends FormRequest
             'is_public' => 'boolean',
             'status' => 'in:active,inactive,maintenance',
             'sort_order' => 'nullable|integer|min:0',
+            'auto_capture_type' => 'nullable|in:mid,newborn,items,event_items',
+            'auto_server_game_id' => 'required_with:auto_capture_type|nullable|integer|exists:server_game_login,id',
+            'auto_server_id' => 'required_with:auto_capture_type|nullable|integer|exists:servers,id',
+            'auto_server_index' => 'sometimes|integer|min:1|max:20',
         ];
     }
     protected function prepareForValidation()

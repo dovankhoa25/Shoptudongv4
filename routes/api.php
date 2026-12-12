@@ -5,6 +5,7 @@ use App\Http\Controllers\Api\ApiGemOrderController;
 use App\Http\Controllers\Api\ApiOrderController;
 use App\Http\Controllers\Api\App\CarotRechargeController as AppCarotRechargeController;
 use App\Http\Controllers\Api\Auth\FacebookLoginController;
+use App\Http\Controllers\Api\Auth\BrowserSessionController;
 use App\Http\Controllers\Api\Auth\GoogleLoginController;
 use App\Http\Controllers\Api\Auth\LoginController;
 use App\Http\Controllers\Api\Auth\LogoutController;
@@ -13,6 +14,7 @@ use App\Http\Controllers\Api\Auth\PasswordResetController;
 use App\Http\Controllers\Api\Auth\RefreshTokenController;
 use App\Http\Controllers\Api\Auth\RegisterController;
 use App\Http\Controllers\Api\Auth\SessionController;
+use App\Http\Middleware\UseBrowserAuthCookie;
 use App\Http\Controllers\Api\BotController;
 use App\Http\Controllers\Api\CardTypeController;
 use App\Http\Controllers\Api\CarotRechargeController;
@@ -64,6 +66,19 @@ Route::prefix('auth')->group(function (): void {
         ->middleware('throttle:5,1');
     Route::post('/refresh', RefreshTokenController::class)
         ->middleware('throttle:30,1');
+
+    Route::prefix('browser')->name('api.browser-auth.')->group(function (): void {
+        Route::middleware(['throttle:10,1', UseBrowserAuthCookie::class])->group(function (): void {
+            Route::post('/login', [LoginController::class, 'store']);
+            Route::post('/register', [RegisterController::class, 'store']);
+            Route::post('/google', GoogleLoginController::class);
+            Route::post('/facebook', FacebookLoginController::class);
+        });
+        Route::middleware(['throttle:30,1', UseBrowserAuthCookie::class])->group(function (): void {
+            Route::post('/refresh', [BrowserSessionController::class, 'refresh'])->name('refresh');
+            Route::post('/logout', [BrowserSessionController::class, 'logout'])->name('logout');
+        });
+    });
 });
 
 Route::post('/broadcasting/auth', function (Request $request) {

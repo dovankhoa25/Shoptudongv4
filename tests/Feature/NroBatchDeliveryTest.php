@@ -26,6 +26,21 @@ class NroBatchDeliveryTest extends TestCase
         $this->listing=$this->actingAs($this->seller,'web')->postJson('/admin/nro-shop/accounts/'.$this->account->id.'/listings',[
             'price'=>1000,'costPrice'=>400,'stockMode'=>'auto','items'=>[['id'=>$inventory,'quantity'=>1]]])->assertOk()->json('id');
     }
+
+    public function test_new_machine_restores_a_multi_order_manifest_without_local_files():void {
+        $this->order();$this->order();$first=$this->claim();$second=$this->claim();$plan=$this->plan([$first,$second]);
+        $this->postJson($this->url('begin'),$plan)->assertOk();
+        $handoff=app(\App\Services\UnifiedToolHandoff::class);$instance=(string)Str::uuid();$handoff->activate('test-tool',$instance);
+        $queued=DB::table('nro_worker_jobs')->where('status','queued')->count();$handoff->activate('test-tool',$instance);
+        $this->assertSame($queued,DB::table('nro_worker_jobs')->where('status','queued')->count());
+        $this->instance=(string)Str::uuid();$new=$this->claim();
+        $restored=$this->postJson($this->url('recovery'),['workerInstance'=>$this->instance,'jobId'=>$new['id'],'leaseToken'=>$new['leaseToken'],'batchKey'=>$plan['batchKey']])
+            ->assertOk()->assertJsonCount(2,'members')->json();
+        $this->assertSame($plan['members'][0]['checkpoint'],$restored['members'][0]['checkpoint']);
+        $this->postJson($this->url('receipt'),$this->receiptPayload($plan))->assertOk();
+        $this->postJson($this->url('receipt'),$this->receiptPayload($plan))->assertOk();
+        $this->assertEquals(20,DB::table('item_order_items')->sum('delivered'));
+    }
     private function payload(int $quantity):array {
         return ['schemaVersion'=>1,'catalogVersion'=>'17','completeness'=>['bag'=>true,'chest'=>true,'equipped'=>true],
             'snapshot'=>['capturedAt'=>now()->toIso8601String(),'character'=>['id'=>1,'name'=>'bot','gender'=>0],

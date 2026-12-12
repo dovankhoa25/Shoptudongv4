@@ -27,6 +27,8 @@ return Application::configure(basePath: dirname(__DIR__))
         },
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        // Game passwords are opaque values; match Laravel's existing password exceptions.
+        $middleware->trimStrings(except: ['account_password']);
         $middleware->replace(\Illuminate\Http\Middleware\TrustProxies::class,
             \App\Http\Middleware\ResolveSecurityClientIp::class);
         $middleware->prepend(\App\Http\Middleware\ApplyFrontendClientCors::class);

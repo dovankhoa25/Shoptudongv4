@@ -88,6 +88,7 @@ Route::prefix('nro-worker')->middleware([NroWorkerKey::class, 'throttle:600,1,nr
     Route::post('jobs/{id}/ready', [NroWorkerController::class, 'ready'])->whereNumber('id');
     Route::post('jobs/{id}/trade-phase', [NroWorkerController::class, 'tradePhase'])->whereNumber('id');
     Route::post('accounts/{id}/batch-begin', [NroBatchController::class, 'begin'])->whereNumber('id');
+    Route::post('accounts/{id}/batch-recovery', [NroBatchController::class, 'recovery'])->whereNumber('id');
     Route::post('accounts/{id}/batch-receipt', [NroBatchController::class, 'receipt'])->whereNumber('id');
     Route::post('accounts/{id}/batch-stock', [NroBatchController::class, 'stock'])->whereNumber('id');
     Route::post('jobs/{id}/begin-round', [NroWorkerController::class, 'beginRound'])->whereNumber('id');

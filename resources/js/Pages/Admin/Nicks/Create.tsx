@@ -20,6 +20,7 @@ import axios from "axios";
 import { UploadFull } from '@/Components/Upload/CustomUpload';
 import { useNickBackgroundUploads } from '@/Hooks/useNickBackgroundUploads';
 import { MAX_NICK_IMAGES, MAX_NICK_IMAGE_URL_TEXT } from '@/Utils/NickMediaLimits';
+import AutoAccountPublish from './components/AutoAccountPublish';
 
 const { TextArea } = Input;
 
@@ -246,6 +247,7 @@ export default function NickCreatePage() {
     const [imageUrls, setImageUrls] = useState<string>('');
     const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
     const [backgroundMode, setBackgroundMode] = useState(backgroundUpload);
+    const [publishMode, setPublishMode] = useState<'manual' | 'auto'>('manual');
     const [submissionLocked, setSubmissionLocked] = useState(false);
     const submittedPayload = useRef<Record<string, unknown> | null>(null);
     const uploads = useNickBackgroundUploads(images, backgroundMode && imageMode === 'upload');
@@ -460,13 +462,13 @@ export default function NickCreatePage() {
             {/* Header */}
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
                 <div>
-                    <h1 className="text-xl sm:text-2xl font-bold text-gray-900">{backgroundMode ? 'Đăng nick · Xử lý ảnh nền' : 'Thêm nick mới'}</h1>
+                    <h1 className="text-xl sm:text-2xl font-bold text-gray-900">{publishMode === 'auto' ? 'Đăng acc tự động' : backgroundMode ? 'Đăng nick · Xử lý ảnh nền' : 'Thêm nick mới'}</h1>
                     <p className="text-sm sm:text-base text-gray-600 mt-1">
                         Tạo nick mới để bán trên hệ thống
                     </p>
                 </div>
 
-                <div className="flex gap-2 sm:gap-3">
+                {publishMode === 'manual' && <div className="flex gap-2 sm:gap-3">
                     <Button
                         icon={<ImageIcon className="w-4 h-4" />}
                         onClick={() => setMobileDrawerOpen(true)}
@@ -486,9 +488,14 @@ export default function NickCreatePage() {
                     >
                         Lưu
                     </Button>
-                </div>
+                </div>}
             </div>
 
+            <Radio.Group className="mb-5" optionType="button" buttonStyle="solid" value={publishMode}
+                disabled={loading || submissionLocked || (backgroundMode && imageMode === 'upload' && !uploads.complete)}
+                onChange={event => setPublishMode(event.target.value)}
+                options={[{ label: 'Đăng thủ công', value: 'manual' }, { label: 'QLTK chụp và đăng tự động', value: 'auto' }]} />
+            {publishMode === 'auto' ? <AutoAccountPublish /> : <>
             <div className="mb-4 space-y-3">
                 <Space wrap>
                     <Button disabled={loading || submissionLocked} onClick={() => setBackgroundMode(!backgroundMode)}>
@@ -739,6 +746,7 @@ export default function NickCreatePage() {
                     onImageUrlsChange={handleImageUrlsChange}
                 />
             </Drawer>
+            </>}
         </div>
     );
 }

@@ -48,8 +48,7 @@ class NroOrderFlow
         $cooldown=$retryAt && \Carbon\Carbon::parse($retryAt)->isFuture();
         $canRequestRefund=!$terminal && !$done && !$order->cancel_requested && !$pendingRecovery
             && $order->status!=='review' && NroOrderRefund::eligible($order,$pendingRecovery);
-        $canAdminRefund=!$terminal && !$done && !$pendingRecovery && !$activeJob && !$accountAudit
-            && $order->status==='awaiting_receipt' && !in_array($session['status'] ?? '',self::ACTIVE_SESSIONS,true);
+        $canAdminRefund=!$terminal && ($session['status'] ?? '')!=='trading';
 
         if ($terminal) {
             $phase='closed'; $label='Đơn đã kết thúc';

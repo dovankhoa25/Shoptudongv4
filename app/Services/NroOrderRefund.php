@@ -62,16 +62,23 @@ class NroOrderRefund
                 return;
             }
             if (!$admin) NroShopService::require(self::eligible($o), 'Chỉ yêu cầu hoàn khi kho thiếu đồ hoặc acc kho bị game khóa.');
+            if ($admin) {
+                NroShopService::require(!NroOrderFlow::terminal($o->status), 'Đơn đã kết thúc.');
+                NroShopService::require(!DB::table('nro_delivery_sessions')->where('order_id',$id)
+                    ->where(fn($q)=>$q->where('trade_in_flight',true)->orWhere('status','trading'))->exists(),
+                    'Đơn đang giao dịch trong game. Chờ lượt giao kết thúc trước khi hủy.');
+            } else {
             NroShopService::require(!DB::table('nro_worker_jobs')->where('account_id',$o->account_id)->whereNotNull('audit_order_id')->whereIn('status',['queued','processing'])->exists(), 'Chờ tool kiểm tra kho xong trước khi hoàn tiền.');
             NroShopService::require(!NroRoundRecovery::pending((int)$o->id), 'Bot cần khôi phục kết quả lượt giao trước khi xử lý hoàn tiền.');
             NroShopService::require($o->status === 'awaiting_receipt', 'Dừng phiên và đối soát kết quả trước khi hoàn tiền.');
             NroShopService::require(!DB::table('nro_worker_jobs')->where('order_id', $id)->whereIn('status', ['queued','processing','review'])->exists(), 'Đơn còn công việc đang chạy hoặc chờ đối soát.');
             NroShopService::require(!DB::table('nro_delivery_sessions')->where('order_id', $id)->whereIn('status', ['queued','preparing','ready','trading','review'])->exists(), 'Phiên nhận đồ chưa kết thúc hoặc chưa rõ kết quả.');
+            }
             $lines = DB::table('item_order_items')->where('order_id', $id)->get();
             NroShopService::require($lines->contains(fn($i)=>$i->delivered < $i->quantity), 'Đơn đã giao đủ, không còn phần chưa giao để hoàn.');
             NroShopService::require($amount >= 1 && $amount <= (int)$o->price - (int)$o->refund_amount, 'Số tiền hoàn vượt tiền còn lại của đơn.');
             $partial = $lines->contains(fn($i)=>$i->delivered > 0);
-            NroShopService::require(!$partial, 'Đơn đã nhận một phần: tiếp tục nhận đủ, không thể hoàn tiền.');
+            NroShopService::require($admin || !$partial, 'Đơn đã nhận một phần: tiếp tục nhận đủ, không thể hoàn tiền.');
             if (!$admin) NroShopService::require($amount === (int)$o->price, 'Khách hủy đơn: phải hoàn đủ tiền đơn.');
             foreach (DB::table('item_inventory_reservations')->where('order_id',$id)->where('status','held')->lockForUpdate()->get() as $res) {
                 DB::table('nro_inventory_items')->where('id',$res->inventory_item_id)->decrement('reserved',$res->quantity);
@@ -90,7 +97,7 @@ class NroOrderRefund
             DB::table('item_orders')->where('id',$id)->update(NroOrderFlow::terminalChanges('refunded',$amount));
             NroOrderFlow::closeExecution($id,'refunded');
             $listing = DB::table('item_listings')->where('id',$o->listing_id)->lockForUpdate()->first();
-            if ($listing && $listing->stock_mode === 'fixed' && $listing->status !== 'archived') {
+            if (!$partial && $listing && $listing->stock_mode === 'fixed' && $listing->status !== 'archived') {
                 DB::table('item_listings')->where('id',$listing->id)->update([
                     'packages_remaining'=>(int)($listing->packages_remaining ?? 0)+(int)($o->package_quantity ?? 1),
                     'status'=>$listing->status === 'sold' ? 'active' : $listing->status, 'updated_at'=>now(),

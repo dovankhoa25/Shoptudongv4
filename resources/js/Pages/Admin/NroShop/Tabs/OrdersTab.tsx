@@ -146,19 +146,19 @@ export default function OrdersTab({ dataVersion, canRefund, canCheck, canReconci
                         title: 'Xử lý', width: 190,
                         render: (_: unknown, o: Order) => !o.flow?.terminal && !['completed','refunded'].includes(o.status) ? <div>
                             {canCheck && o.flow?.canCheckStock && <Button size="small" className="mb-2" onClick={() => setStockCheck(o)}>Kiểm tra kho / Lượt giao</Button>}
-                            {o.items.some(i=>i.delivered>0) && <div className="mb-2 text-xs text-amber-600">Đã nhận một phần · Cần giao đủ</div>}
+                            {o.items.some(i=>i.delivered>0) && <div className="mb-2 text-xs text-amber-600">Đã nhận một phần · Có thể hoàn phần còn lại</div>}
                             {canRefund && <Button size="small" danger disabled={!o.flow?.canAdminRefund}
                                 onClick={() => { form.resetFields(); form.setFieldsValue({ amount: o.items.some(i => i.delivered > 0) ? undefined : Number(o.price) }); setRefund(o); }}>Hoàn tiền</Button>}
-                            {(o.status !== 'awaiting_receipt' || (!!o.session && ['queued','preparing','ready','trading','review'].includes(o.session.status))) && <div className="mt-1 text-xs text-slate-500">Kết thúc phiên / đối soát trước</div>}
+                            {!o.flow?.canAdminRefund && <div className="mt-1 text-xs text-slate-500">Đang giao dịch · Chờ lượt giao kết thúc</div>}
                         </div> : null,
                     }] : []),
                 ]}
             />
             {stockCheck && <OrderStockCheckModal key={stockCheck.id} order={stockCheck} canReconcile={canReconcile} onClose={() => setStockCheck(null)} onChanged={reload} />}
             <Modal title={`Hoàn tiền đơn #${refund?.id || ''}`} open={!!refund} onCancel={() => !saving && setRefund(null)}
-                okText="Xác nhận hoàn tiền" cancelText="Đóng" confirmLoading={saving} okButtonProps={{ disabled: partial }} onOk={() => form.submit()}>
+                okText="Xác nhận hoàn tiền" cancelText="Đóng" confirmLoading={saving} okButtonProps={{ disabled: !refund?.flow?.canAdminRefund }} onOk={() => form.submit()}>
                 <p className="mb-3">Người mua: <strong>{refund?.buyerUsername}</strong> · Tiền đơn: {money(refund?.price || 0)}</p>
-                <Alert type="warning" showIcon message={partial ? 'Đơn đã giao một phần: phải tiếp tục giao đủ, không được hoàn tiền.' : 'Admin nhập số tiền cần hoàn, tối đa bằng tiền đơn.'}
+                <Alert type="warning" showIcon message={partial ? 'Đơn đã giao một phần. Admin kiểm tra phần đã nhận và nhập số tiền hoàn cho phần còn lại.' : 'Admin nhập số tiền cần hoàn, tối đa bằng tiền đơn.'}
                     description="Xác nhận sẽ kết thúc đơn và giải phóng đồ chưa giao. Nếu hoàn ít hơn tiền đơn, phần chênh lệch không tự hoàn thêm. Tool không tự hoàn tiền." />
                 <Form form={form} layout="vertical" className="mt-4" onFinish={async v => {
                     setSaving(true);
@@ -167,7 +167,7 @@ export default function OrdersTab({ dataVersion, canRefund, canCheck, canReconci
                     finally { setSaving(false); }
                 }}>
                     <Form.Item name="amount" label="Số tiền hoàn (đ)" rules={[{ required: true, message: 'Nhập số tiền cần hoàn' }]}>
-                        <InputNumber className="!w-full" min={1} max={Number(refund?.price || 0)} precision={0} disabled={partial || saving} />
+                        <InputNumber className="!w-full" min={1} max={Number(refund?.price || 0)} precision={0} disabled={saving} />
                     </Form.Item>
                     <Form.Item name="note" label="Lý do / kết quả kiểm tra" rules={[{ required: true, min: 10, max: 250, message: 'Nhập lý do từ 10–250 ký tự' }]}>
                         <Input.TextArea rows={3} maxLength={250} showCount />

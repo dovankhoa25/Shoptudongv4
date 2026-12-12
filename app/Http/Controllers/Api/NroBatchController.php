@@ -133,6 +133,23 @@ class NroBatchController extends Controller
             return response()->json(['ok'=>true]);
         },3);
     }
+
+    public function recovery(Request $r,int $id) {
+        $v=$r->validate(['workerInstance'=>'required|uuid','jobId'=>'required|integer','leaseToken'=>'required|uuid','batchKey'=>'required|uuid']);
+        return DB::transaction(function()use($r,$id,$v){
+            NroAccount::whereKey($id)->lockForUpdate()->firstOrFail();$current=$this->owned($r,$id,$v,true);
+            $rows=DB::table('nro_delivery_rounds as r')->join('nro_worker_jobs as j','j.id','=','r.job_id')->where('j.account_id',$id)->where('r.batch_key',$v['batchKey'])
+                ->select('r.*','j.lease_token','j.delivery_session_id')->orderBy('r.id')->get();
+            abort_unless($rows->isNotEmpty() && $rows->contains(fn($row)=>$row->order_id==$current->order_id),404);
+            abort_unless($rows->every(fn($row)=>$row->status==='started'),409,'Lượt đã có kết quả; tải lại đơn để tiếp tục.');
+            $session=DB::table('nro_delivery_sessions')->where('id',$rows->first()->delivery_session_id)->first();
+            return response()->json(['batchKey'=>$v['batchKey'],'accountId'=>$id,'sequence'=>$rows->first()->id,
+                'recipientName'=>$session?->recipient_name??'','characterId'=>$session?->recipient_character_id??0,
+                'members'=>$rows->map(fn($row)=>['jobId'=>$row->job_id,'leaseToken'=>$row->lease_token,'roundKey'=>$row->round_key,'orderId'=>$row->order_id,
+                  'checkpoint'=>json_decode($row->before_json,true),
+                  'lines'=>DB::table('item_order_items')->where('order_id',$row->order_id)->get()->map(fn($i)=>['id'=>$i->id,'quantity'=>$i->quantity,'delivered'=>$i->delivered,'item'=>json_decode($i->item_json,true)])->all()])->all()])->header('Cache-Control','no-store');
+        },3);
+    }
     public static function currentStock(int $id,?string $key): bool {
         if(DB::table('nro_delivery_rounds as r')->join('nro_worker_jobs as j','j.id','=','r.job_id')->where('j.account_id',$id)->where('r.status','started')->exists()) return false;
         $last=DB::table('nro_delivery_rounds as r')->join('nro_worker_jobs as j','j.id','=','r.job_id')->where('j.account_id',$id)->orderByDesc('r.id')->value('r.batch_key');

@@ -1,8 +1,16 @@
-FINANCIAL WEBHOOK INGRESS - 2026-11-02
+FINANCIAL WEBHOOK INGRESS - updated 2026-11-05
 
 Protected paths:
-  /api/charge/callback
   /api/webhook/sepay
+
+CARD CALLBACK
+  /api/charge/callback no longer requires a peer in the Cloudflare allowlist.
+  ThrottlePublicIngress applies the separate card-callback limiter: 30 requests
+  per minute per resolved client IP. Excess requests return 429 with Retry-After
+  before route bindings/controllers. Invalid payloads count toward the budget.
+  Callback signature validation and duplicate-payment protection still apply.
+  /api/recharge/card and /api/charge keep their existing authentication/limits.
+  SePay and GPM rate limits remain unchanged.
 
 RestrictFinancialWebhookIngress is the first global HTTP middleware. It checks
 the original connection address against the 22 owner-supplied Cloudflare IPv4/
@@ -27,15 +35,17 @@ Do not add localhost or private proxy ranges to the Cloudflare allowlist to work
 around this: that would let all traffic through that proxy bypass the check.
 
 DEPLOY
-1. Back up bootstrap/app.php. Copy the new app/ and config/ files into the Laravel
-   root first, then upload bootstrap/app.php last. Keep the package outside public/.
-2. Confirm the hosting requirement above before activating payment callbacks.
+1. Upload the updated app/Http/Middleware/RestrictFinancialWebhookIngress.php,
+   app/Http/Middleware/ThrottlePublicIngress.php and
+   app/Providers/AppServiceProvider.php together. No frontend build is needed.
+2. The hosting requirement above applies only to SePay's peer allowlist.
 3. Run: php artisan config:clear
    This command does not flush Redis. A config cache may be rebuilt after checking
    that the connection-peer setting is correct.
-4. Verify that disallowed direct requests get 403, and a provider callback through
-   Cloudflare still passes the existing credential/signature checks and is applied
-   only once. No live payment was sent during local validation.
+4. Verify that SePay disallowed direct requests get 403. Card callbacks from any
+   peer must reach payload/signature validation; request 31 in a minute from the
+   same resolved IP must get 429. Valid callbacks must still apply only once.
+   No live payment was sent during local validation.
 
 LIMIT
 This is a Cloudflare ingress allowlist, not an allowlist of payment-provider IPs.
@@ -44,7 +54,6 @@ To block those callers before DB access as well, obtain the full authorized
 provider IPs and enforce those at Cloudflare/WAF or with verified client-IP rules.
 
 VALIDATION
-61 local PHPUnit tests / 595 assertions passed. Coverage includes 0 SQL/cache
-activity for denied requests with monitoring enabled; IPv4, IPv6, IPv4-mapped
-IPv6; spoofed forwarding/signed headers; encoded/trailing-slash paths; and
-existing card/SePay/GPM payment authentication and duplicate callback handling.
+Regression coverage includes SePay allowlist rejection before SQL/cache, card
+callback 30/31 request boundary, independent IPs, minute reset, forged headers,
+encoded/trailing-slash paths and existing payment authentication/idempotency.

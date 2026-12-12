@@ -9,7 +9,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 final class RestrictFinancialWebhookIngress
 {
-    private const PATHS = ['api/charge/callback', 'api/webhook/sepay'];
+    private const PATHS = ['api/webhook/sepay'];
 
     public function handle(Request $request, Closure $next): Response
     {

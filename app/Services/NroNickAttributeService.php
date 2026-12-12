@@ -30,7 +30,13 @@ class NroNickAttributeService
     {
         $snapshot = $account->latest_snapshot_id ? NroAccountSnapshot::where('account_id', $account->id)->findOrFail($account->latest_snapshot_id) : null;
         $data = $snapshot?->data_json ?? [];
-        $server = DB::table('servers')->where('id', $account->server_id)->first();
+        return [...$this->previewData($data, $category, (int) $account->server_id, $nick), 'snapshotId' => $snapshot?->id];
+    }
+
+    /** Native capture jobs use the same attribute mapping without joining the stock-worker account pool. */
+    public function previewData(array $data, Category $category, int $serverId, ?Nick $nick = null): array
+    {
+        $server = DB::table('servers')->where('id', $serverId)->first();
         $gender = data_get($data, 'character.gender');
         $planet = is_numeric($gender) ? ([0 => 'Trái Đất', 1 => 'Namec', 2 => 'Xayda'][(int) $gender] ?? null) : null;
         $costumes = collect(['equipped', 'bag', 'chest', 'collectionChest'])
@@ -58,7 +64,7 @@ class NroNickAttributeService
                     'autoFill' => in_array($kind, ['hanhtinh', 'server', 'sever', 'caitrang', 'dangki', 'dangky']),
                     'source' => $old !== null ? 'existing' : (count($matches) === 1 ? (in_array($kind, ['dangki', 'dangky']) ? 'default' : 'snapshot') : 'manual')];
             })->values()->all();
-        return ['snapshotId' => $snapshot?->id, 'fields' => $fields];
+        return ['snapshotId' => null, 'fields' => $fields];
     }
 
     /** Called in the publishing transaction so searchable rows and display cache stay together. */

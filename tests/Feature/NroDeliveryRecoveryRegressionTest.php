@@ -154,6 +154,15 @@ class NroDeliveryRecoveryRegressionTest extends TestCase
         $new=app(NroReceivingService::class)->start($buyer,$order,['mode'=>'auto','username'=>'fixed','password'=>'test-fixed','requestKey'=>(string)Str::uuid()]);
         $this->assertNotEquals($session,$new);$this->assertSame(0,DB::table('item_order_items')->where('order_id',$order)->sum('delivered'));
     }
+
+    public function test_invalid_recipient_conditions_allow_new_credentials_without_refunding():void {
+        foreach(['CharacterMissing','receiver_power_low','receiver_map_locked','receiver_navigation_failed','receiver_network_unavailable'] as $kind){
+            [$a,$buyer,$order,$session,$job]=$this->recoveryFixture('auto');
+            $this->postJson('/app/nro-worker/jobs/'.$job['id'].'/complete',['leaseToken'=>$job['leaseToken'],'outcome'=>'login_failed','loginAccountRole'=>'receiver','loginFailureKind'=>$kind,'retryable'=>true])->assertOk();
+            $flow=app(NroShopService::class)->order($order)['flow'];$this->assertTrue($flow['canReceive'],$kind);$this->assertFalse($flow['canRequestRefund'],$kind);
+            $this->assertSame('Sửa thông tin nhận',$flow['receiveActionLabel']);$this->assertFalse($a->fresh()->login_sale_blocked);
+        }
+    }
     public function test_receiver_retry_message_takes_precedence_over_checkpoint_recovery(): void {
         [$a,$buyer,$order,$session,$job]=$this->recoveryFixture('auto');
         $this->beginCheckpointRound($job);

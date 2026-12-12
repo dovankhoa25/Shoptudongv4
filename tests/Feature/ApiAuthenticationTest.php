@@ -95,6 +95,65 @@ class ApiAuthenticationTest extends TestCase
         $this->postJson('/api/auth/refresh', $payload)->assertStatus(422)->assertJsonPath('error', 'invalid_grant');
     }
 
+    public function test_browser_session_rotates_an_http_only_cookie_and_logs_out_without_a_bearer(): void
+    {
+        $client = $this->firstPartyPasswordClient();
+        $user = User::factory()->create();
+        $origin = 'http://localhost:3000';
+        $session = ['client_id' => (string) $client->id];
+        config()->set('cors.static_allowed_origins', [$origin]);
+        $this->withHeader('Origin', $origin)->withServerVariables(['HTTPS' => 'on']);
+
+        $this->postJson('/api/auth/browser/refresh', $session)->assertUnauthorized();
+        $login = $this->postJson('/api/auth/browser/login', [
+            ...$session,
+            'login' => $user->username,
+            'password' => 'password',
+        ])->assertOk()
+            ->assertHeader('Access-Control-Allow-Origin', $origin)
+            ->assertHeader('Access-Control-Allow-Credentials', 'true')
+            ->assertJsonMissingPath('authorization.refresh_token');
+
+        $cookie = $login->headers->getCookies()[0];
+        $this->assertTrue($cookie->isHttpOnly());
+        $this->assertTrue($cookie->isSecure());
+        $this->assertTrue($cookie->isPartitioned());
+        $this->assertSame('none', $cookie->getSameSite());
+        $this->assertSame('/api/auth/browser', $cookie->getPath());
+        $this->assertSame('', $cookie->getDomain() ?? '');
+        $this->assertStringContainsString('no-store', $login->headers->get('Cache-Control'));
+
+        $refresh = $this->withCredentials()->withUnencryptedCookie($cookie->getName(), $cookie->getValue())
+            ->postJson('/api/auth/browser/refresh', $session)
+            ->assertOk()->assertJsonMissingPath('refresh_token');
+        $rotated = $refresh->getCookie($cookie->getName(), decrypt: false);
+        $this->assertNotSame($cookie->getValue(), $rotated->getValue());
+        $this->postJson('/api/auth/browser/refresh', $session)->assertStatus(422)
+            ->assertJsonPath('error', 'invalid_grant')->assertCookieMissing($cookie->getName());
+
+        $this->getJson('/api/me', ['Authorization' => 'Bearer '.$refresh->json('access_token')])
+            ->assertOk()->assertJsonPath('user.id', $user->id);
+
+        $this->withUnencryptedCookie($rotated->getName(), $rotated->getValue())
+            ->postJson('/api/auth/browser/logout', $session)->assertOk()->assertCookieExpired($cookie->getName());
+        $this->assertTrue($user->tokens()->where('revoked', false)->doesntExist());
+        $this->postJson('/api/auth/browser/refresh', $session)->assertStatus(422)->assertJsonPath('error', 'invalid_grant');
+    }
+
+    public function test_browser_cookie_endpoints_require_a_registered_origin_and_json(): void
+    {
+        $client = $this->firstPartyPasswordClient();
+        $session = ['client_id' => (string) $client->id];
+
+        $this->withHeader('Origin', 'https://untrusted.example')
+            ->postJson('/api/auth/browser/logout', $session)
+            ->assertUnprocessable()->assertJsonValidationErrors('client_id');
+
+        $this->withHeader('Origin', 'http://localhost:3000')
+            ->post('/api/auth/browser/logout', $session, ['Accept' => 'application/json'])
+            ->assertUnsupportedMediaType();
+    }
+
     private function firstPartyPasswordClient(): Client
     {
         $client = app(ClientRepository::class)->createPasswordGrantClient(

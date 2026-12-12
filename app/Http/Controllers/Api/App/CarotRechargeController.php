@@ -276,6 +276,7 @@ class CarotRechargeController extends Controller
 
     private function isAuthorizedApp(Request $request): bool
     {
+        if ($request->attributes->get('unified_hmac_verified') === true) return true;
         $appKey = config('services.carot_app_key');
 
         return $appKey && hash_equals($appKey, (string) $request->header('X-App-Key'));

@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use App\Enums\Permission;
-use App\Helpers\AccountEncrypt;
 use App\Jobs\ProcessNickMedia;
 use App\Models\Category;
 use App\Models\Nick;
@@ -303,9 +302,9 @@ class NickPublicationService
                         return;
                     }
                 }
-                $nick = Nick::create([
+                $nick = app(NickListingService::class)->create([
                     'user_id' => $user->id, 'category_id' => $category->id,
-                    'account_name' => $data['account_name'], 'account_password' => AccountEncrypt::encrypt($data['account_password']),
+                    'account_name' => $data['account_name'], 'account_password' => $data['account_password'],
                     'price' => $data['price'], 'description' => $data['description'] ?? null,
                     'listing_type' => $data['listing_type'], 'status' => 'not_sold',
                     'attribute_cache_json' => json_encode($cache),

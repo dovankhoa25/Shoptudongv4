@@ -26,6 +26,10 @@ class CategoryResource extends JsonResource
             'is_public' => $this->is_public,
             'status' => $this->status,
             'sort_order' => $this->sort_order,
+            'auto_capture_type' => $this->auto_capture_type,
+            'auto_server_game_id' => $this->auto_server_game_id,
+            'auto_server_id' => $this->auto_server_id,
+            'auto_server_index' => $this->auto_server_index,
             'created_at' => $this->created_at,
             // Relations
             'game_type' => new GameTypeResource($this->whenLoaded('gameType')),

@@ -376,6 +376,15 @@ Route::prefix('admin')
             });
 
             Route::prefix('accounts')->name('accounts.')->group(function () {
+                Route::get('/auto/config', [\App\Http\Controllers\Admin\AccountAutoController::class, 'config'])
+                    ->middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage, Permission::CategoriesManage))->name('auto.config');
+                Route::middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage))->group(function () {
+                    $controller = \App\Http\Controllers\Admin\AccountAutoController::class;
+                    Route::get('/auto', [$controller, 'index'])->name('auto.index');
+                    Route::post('/auto', [$controller, 'store'])->name('auto.store');
+                    Route::patch('/auto/{id}', [$controller, 'update'])->whereNumber('id')->name('auto.update');
+                    Route::post('/auto/{id}/retry', [$controller, 'retry'])->whereNumber('id')->name('auto.retry');
+                });
                 Route::middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage))->group(function () {
                     Route::get('/create-background', [NickPublicationController::class, 'create'])->name('create-background');
                     Route::post('/media-uploads', [NickPublicationController::class, 'upload'])->middleware('throttle:180,1')->name('media-uploads.store');

@@ -11,6 +11,11 @@ class FirstPartyClientService
 {
     public function validate(Request $request, string $clientId): Client
     {
+        $validatedClient = $request->attributes->get('validated_first_party_client');
+        if ($validatedClient instanceof Client && (string) $validatedClient->getKey() === $clientId) {
+            return $validatedClient;
+        }
+
         $client = Passport::client()->newQuery()
             ->whereKey($clientId)
             ->where('revoked', false)
@@ -23,6 +28,8 @@ class FirstPartyClientService
                 'client_id' => 'This client is not allowed to use direct login.',
             ]);
         }
+
+        $request->attributes->set('validated_first_party_client', $client);
 
         return $client;
     }

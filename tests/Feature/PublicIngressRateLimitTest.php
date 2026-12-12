@@ -238,6 +238,34 @@ class PublicIngressRateLimitTest extends TestCase
         $this->getJson('/app/v3/gem/bots')->assertUnauthorized();
     }
 
+    public function test_admin_nick_and_image_flow_keeps_its_legacy_guards_without_the_new_ingress_budget(): void
+    {
+        config([
+            'ingress_rate_limits.per_minute.admin' => 1,
+            'ingress_rate_limits.per_minute.storage' => 1,
+        ]);
+        $this->getJson('/admin/unknown-ingress')->assertNotFound();
+        $this->getJson('/admin/another-unknown')->assertTooManyRequests();
+
+        // An exhausted new admin budget must not reject these routes. Guests
+        // still fail the existing authentication checks instead of gaining access.
+        $this->postJson('/admin/games/accounts/media-uploads')->assertUnauthorized();
+        $this->postJson('/admin/games/accounts/media-publications')->assertUnauthorized();
+        $this->postJson('/admin/games/accounts')->assertUnauthorized();
+        $this->putJson('/admin/games/accounts/123')->assertUnauthorized();
+        $this->getJson('/admin/games/accounts/create')->assertUnauthorized();
+        $this->getJson('/admin/games/accounts-extra')->assertTooManyRequests();
+
+        $this->getJson('/storage/unknown-document')->assertForbidden();
+        $this->getJson('/storage/another-document')->assertTooManyRequests();
+        // Test storage still rejects unsigned private URLs; the new IP limiter
+        // no longer intercepts image reads. Public files are served by the host.
+        foreach (['/storage/123/photo.png', '/storage/123/photo.JPG', '/%73torage/123/photo.webp'] as $path) {
+            $this->getJson($path)->assertForbidden();
+        }
+        $this->putJson('/storage/123/photo.png')->assertTooManyRequests();
+    }
+
     private function signedGet(
         string $path,
         string $clientIp,

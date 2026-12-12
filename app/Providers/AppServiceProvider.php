@@ -108,6 +108,9 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('balance-deposit', fn (Request $request) => Limit::perMinute(100)
             ->by('balance-deposit:'.($request->user()?->id ?? $request->ip()))
         );
+        RateLimiter::for('card-callback', fn (Request $request) => Limit::perMinute(30)
+            ->by('card-callback:'.$request->ip())
+        );
         RateLimiter::for('financial-webhook', fn (Request $request) => Limit::perMinute(180)
             ->by('financial-webhook:'.$request->ip())
         );

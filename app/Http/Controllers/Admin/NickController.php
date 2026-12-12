@@ -136,13 +136,13 @@ class NickController extends Controller
         }
         DB::beginTransaction();
 
-        $encryptedPassword = AccountEncrypt::encrypt($request->input('account_password'));
         try {
             // 1️⃣ Tạo Nick mới 1 lần duy nhất
-            $nick = Nick::create([
+            $listing = app(\App\Services\NickListingService::class);
+            $nick = $listing->create([
                 'category_id' => $request->input('category_id'),
                 'account_name' => $request->input('account_name'),
-                'account_password' => $encryptedPassword,
+                'account_password' => $request->input('account_password'),
                 'price' => $request->input('price'),
                 'description' => $request->input('description'),
                 'listing_type' => $request->input('listing_type', 'normal'),
@@ -202,8 +202,8 @@ class NickController extends Controller
             $mainImageUrl = null;
 
             if ($request->hasFile('images')) {
-                foreach ($request->file('images') as $index => $uploadedFile) {
-                    $media = $nick->addMedia($uploadedFile)->toMediaCollection('images');
+                foreach (array_values($request->file('images')) as $index => $uploadedFile) {
+                    $media = $listing->attachUpload($nick, $uploadedFile, $index);
 
                     // Nếu là file đầu tiên ➜ gán làm snapshot
                     if ($index === 0) {

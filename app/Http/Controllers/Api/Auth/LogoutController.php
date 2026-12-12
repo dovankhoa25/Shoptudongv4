@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Auth;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use App\Models\UserSecurityLog;
 use App\Services\ApiTokenService;
 use Illuminate\Http\JsonResponse;
@@ -37,8 +38,11 @@ class LogoutController extends Controller
 
     public function __invoke(Request $request): JsonResponse
     {
-        $user = $request->user();
+        return $this->logoutUser($request, $request->user());
+    }
 
+    public function logoutUser(Request $request, User $user): JsonResponse
+    {
         $this->tokens->revokeAll($user, 'logout');
 
         UserSecurityLog::create([

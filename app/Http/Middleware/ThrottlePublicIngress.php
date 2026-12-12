@@ -18,11 +18,21 @@ final class ThrottlePublicIngress
         }
 
         $path = trim(rawurldecode($request->getPathInfo()), '/');
+        // Restore the admin nick/image flow to its pre-ingress behavior. Its
+        // existing authentication, permissions and route throttles still apply.
+        if ($this->within($path, ['admin/games/accounts'])
+            || (($request->isMethod('GET') || $request->isMethod('HEAD'))
+                && $this->within($path, ['storage'])
+                && preg_match('/\.(?:jpe?g|png|gif|webp|avif)$/iD', $path))) {
+            return $next($request);
+        }
+
         $bucket = match (true) {
             $path === 'up' => 'health',
+            $path === 'api/charge/callback' => 'card-callback',
             $this->within($path, ['api/chat', 'chat', 'admin/chat']),
             in_array($path, ['api/broadcasting/auth', 'broadcasting/auth'], true) => 'chat',
-            in_array($path, ['api/charge/callback', 'api/webhook/sepay', 'api/webhook/gpmpay'], true),
+            in_array($path, ['api/webhook/sepay', 'api/webhook/gpmpay'], true),
             $this->within($path, ['webhooks']) => 'financial',
             $this->within($path, ['app/v3']) => 'trading-tool',
             $this->within($path, ['app/nro-worker']) => 'worker',
@@ -42,6 +52,7 @@ final class ThrottlePublicIngress
         $request->attributes->set('_ingress_bucket', $bucket);
         $limiter = match ($bucket) {
             'health' => 'health-ingress',
+            'card-callback' => 'card-callback',
             'chat' => 'chat-ingress',
             'financial' => 'financial-webhook',
             default => 'public-ingress',

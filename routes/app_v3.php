@@ -6,6 +6,23 @@ use App\Http\Controllers\AppAuto\VersionThree\ActivityController;
 use App\Http\Middleware\VersionThree\TradingHmac;
 use Illuminate\Support\Facades\Route;
 Route::middleware([TradingHmac::class, 'throttle:3000,1,trading-v3:'])->group(function (): void {
+    Route::post('tool/activate',[\App\Http\Controllers\AppAuto\VersionThree\UnifiedToolController::class,'activate']);
+    Route::prefix('account-auto')->group(function (): void {
+        $controller = \App\Http\Controllers\AppAuto\VersionThree\AccountAutoController::class;
+        Route::post('claim', [$controller, 'claim']);
+        Route::post('jobs/{id}/heartbeat', [$controller, 'heartbeat'])->whereNumber('id');
+        Route::post('jobs/{id}/images', [$controller, 'image'])->whereNumber('id');
+        Route::post('jobs/{id}/complete', [$controller, 'complete'])->whereNumber('id');
+        Route::get('jobs/{id}/receipt', [$controller, 'receipt'])->whereNumber('id');
+    });
+    Route::prefix('carot/recharges')->group(function (): void {
+        $controller=\App\Http\Controllers\Api\App\CarotRechargeController::class;
+        Route::get('pending',[$controller,'pending']);
+        Route::get('{id}/attempt',[\App\Http\Controllers\AppAuto\VersionThree\CarotAttemptController::class,'show'])->whereNumber('id');
+        Route::post('{id}/attempt',[\App\Http\Controllers\AppAuto\VersionThree\CarotAttemptController::class,'store'])->whereNumber('id');
+        Route::post('{id}/success',[$controller,'markSuccess'])->whereNumber('id');
+        Route::post('{id}/failed',[$controller,'markFailed'])->whereNumber('id');
+    });
     Route::get('config', [GemController::class,'config']);
     Route::post('heartbeat', HeartbeatController::class);
     Route::post('activities', [ActivityController::class, 'batch']);
