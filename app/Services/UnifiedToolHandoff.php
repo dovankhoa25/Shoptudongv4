@@ -27,9 +27,16 @@ class UnifiedToolHandoff {
    }
    if($changed)NroAccount::whereIn('id',$changed)->update(['delivery_activity'=>null]);
    // Native captures are repeatable. Each new claim gets a new media namespace; published jobs remain final.
-   AccountAutoJob::where('status','processing')->orWhere(fn($q)=>$q->where('status','waiting_retry')->where('error_code','worker_timeout'))
+   // Only another activated instance can retry a connection failure. An
+   // admin edit clears the worker and lease, leaving the old error code.
+   $retryCodes = $host->instance === null ? ['worker_timeout'] : ['worker_timeout', 'network_exhausted'];
+   AccountAutoJob::whereNotNull('active_key')->where('active_key', '<>', '')->whereNull('nick_id')
+    ->where(fn($q) => $q->where('status', 'processing')
+     ->orWhere(fn($retry) => $retry->where('status', 'waiting_retry')->whereIn('error_code', $retryCodes)
+      ->whereNotNull('worker_instance')->whereNotNull('lease_token')))
     ->update(['status'=>'queued','worker_instance'=>null,'lease_token'=>null,'lease_until'=>null,'claim_key'=>null,'capture_key'=>null,
-      'phase'=>null,'error_code'=>null,'error_message'=>null,'progress_message'=>'Tool mới sẽ tiếp tục xử lý.','updated_at'=>now()]);
+      'result_hash'=>null,'manifest'=>null,'snapshot'=>null,'phase'=>'capture','error_code'=>null,'error_message'=>null,
+      'progress_message'=>'Tool mới sẽ tiếp tục xử lý.','updated_at'=>now()]);
    DB::table('unified_tool_sessions')->where('tool_id',$tool)->update(['instance'=>$instance,'updated_at'=>now()]);
    return array_values(array_unique($changed));
   },3);

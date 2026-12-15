@@ -1,9 +1,7 @@
 <?php
 namespace App\Http\Controllers\Admin;
 
-use App\Helpers\AccountEncrypt;
 use App\Http\Controllers\Controller;
-use App\Models\Category;
 use App\Models\Nick;
 use App\Models\NroAccount;
 use App\Models\NroAccountSnapshot;
@@ -12,7 +10,6 @@ use App\Services\NroListingStock;
 use App\Services\NroSellerPolicy;
 use App\Services\NroAdminSearch;
 use App\Models\Setting;
-use App\Services\NroNickAttributeService;
 use App\Support\ApiCache;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -21,23 +18,9 @@ use Inertia\Inertia;
 
 class NroShopController extends Controller
 {
-    private function nickSummary(?Nick $nick): ?array
-    {
-        if (!$nick) return null;
-        return ['id' => $nick->id, 'status' => $nick->status, 'price' => (string) $nick->price,
-            'description' => $nick->description, 'categoryId' => $nick->category_id,
-            'categoryName' => $nick->category?->name, 'categorySlug' => $nick->category?->slug,
-            'categoryActive' => $nick->category?->status === 'active', 'snapshotId' => $nick->snapshot_id];
-    }
-
-    private function linkedNick(int $accountId): ?Nick
-    {
-        return Nick::withoutUserOwnedScope()->with('category:id,name,slug,status')->where('game_account_id', $accountId)->first();
-    }
-
     private function account(Request $r, int $id): NroAccount
     {
-        $a = NroAccount::whereKey($id)->whereNotNull('usage_type')->firstOrFail();
+        $a = NroAccount::whereKey($id)->where('usage_type', 'warehouse')->firstOrFail();
         abort_unless($r->user()->canViewAllAdminData() || $a->user_id === $r->user()->id, 404);
         return $a;
     }
@@ -46,9 +29,8 @@ class NroShopController extends Controller
     {
         $can = fn (...$p) => collect($p)->contains(fn ($permission) => $r->user()->can($permission));
 
-        return ['refund' => $r->user()->hasAnyRole(['admin','super-admin']), 'accounts' => $can('nro-accounts.view','nro-accounts.manage','nicks.create','nicks.manage','item-listings.manage','nro-settings.manage'),
+        return ['refund' => $r->user()->hasAnyRole(['admin','super-admin']), 'accounts' => $can('nro-accounts.view','nro-accounts.manage','item-listings.manage','nro-settings.manage'),
             'manageAccounts' => $can('nro-accounts.manage'), 'readAccountSnapshots' => $can('nro-accounts.view','nro-accounts.manage'),
-            'publishNick' => $can('nicks.create','nicks.manage'), 'editNick' => $can('nicks.manage'),
             'listings' => $can('item-listings.view','item-listings.manage'), 'manageListings' => $can('item-listings.manage'),
             'orders' => $can('item-orders.view','item-orders.reconcile'), 'reconcile' => $can('item-orders.reconcile'),
             'workers' => $can('nro-workers.manage'), 'settings' => $can('nro-settings.manage'),
@@ -58,7 +40,7 @@ class NroShopController extends Controller
     /** Subquery of the account ids this user is allowed to touch. */
     private function ownedAccountIds(Request $r, bool $includeDeleted = false)
     {
-        $q = NroAccount::whereNotNull('usage_type');
+        $q = NroAccount::where('usage_type', 'warehouse');
         if ($includeDeleted) $q->withTrashed();
         if (!$r->user()->canViewAllAdminData()) $q->where('user_id', $r->user()->id);
 
@@ -84,31 +66,25 @@ class NroShopController extends Controller
     public function index(Request $r)
     {
         $caps = $this->capabilities($r);
-        $q = NroAccount::whereNotNull('usage_type');
+        $q = NroAccount::where('usage_type', 'warehouse');
         if (!$r->user()->canViewAllAdminData()) $q->where('user_id', $r->user()->id);
         $ownedIds = (clone $q)->select('id');
         if($r->attributes->get('admin_live_props')===['accountStats']) return Inertia::render('Admin/NroShop/Index',['accountStats'=>$this->stats($r,$ownedIds)]);
-        $filters = $r->validate(['q' => 'nullable|string|max:100', 'usage' => 'nullable|in:nick,warehouse', 'server' => 'nullable|integer',
-            'state' => 'nullable|in:waiting,published,attention,sold,hidden', 'page' => 'nullable|integer|min:1']);
+        $filters = $r->validate(['q' => 'nullable|string|max:100', 'server' => 'nullable|integer',
+            'state' => 'nullable|in:waiting,attention,hidden', 'page' => 'nullable|integer|min:1']);
         if (!empty($filters['server'])) $filters['server'] = (int) $filters['server'];
         NroAdminSearch::apply($q, $filters['q'] ?? '', 'accounts');
-        if (!empty($filters['usage'])) $q->where('usage_type', $filters['usage']);
         if (!empty($filters['server'])) $q->where('server_id', $filters['server']);
         if (($filters['state'] ?? '') === 'hidden') $q->where('shop_hidden', true);
-        if (($filters['state'] ?? '') === 'waiting') $q->where('publish_status', 'waiting_snapshot');
-        if (($filters['state'] ?? '') === 'published') $q->whereIn('id', Nick::withoutUserOwnedScope()->where('status', 'not_sold')->select('game_account_id'));
+        if (($filters['state'] ?? '') === 'waiting') $q->whereNull('last_synced_at');
         if (($filters['state'] ?? '') === 'attention') $q->where(fn($q)=>$q->where('login_sale_blocked',true)->orWhereIn('publish_status', ['needs_attention', 'scan_failed', 'publish_failed', 'login_blocked']));
-        if (($filters['state'] ?? '') === 'sold') $q->where('status', 'sold');
         $page = $q->orderByDesc('login_sale_blocked')->orderByRaw("CASE WHEN publish_status = 'login_blocked' THEN 0 ELSE 1 END")->orderByDesc('id')->paginate(30);
         $accounts = $page->getCollection();
         $warehouseJobs = DB::table('nro_worker_jobs')->whereIn('account_id', $accounts->pluck('id'))->whereIn('status', ['queued','processing'])->get(['account_id','worker_instance','lease_until','type','status'])->groupBy('account_id');
-        $nicks = Nick::withoutUserOwnedScope()->with('category:id,name,slug,status')->whereIn('game_account_id', $accounts->pluck('id'))
-            ->get(['id','game_account_id','category_id','status','price','description','snapshot_id'])->keyBy('game_account_id');
         $listingCounts = DB::table('item_listings')->whereIn('account_id', $accounts->pluck('id'))
             ->selectRaw("account_id, COUNT(*) as total, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active")
             ->groupBy('account_id')->get()->keyBy('account_id');
         $owners = DB::table('users')->whereIn('id', $accounts->pluck('user_id')->filter()->unique())->pluck('username', 'id');
-        $categories = $r->user()->canViewAllAdminData() ? Category::query() : $r->user()->categories()->wherePivot('can_post', true);
 
         // Only the accounts tab is rendered server-side. Every other tab pulls its own paginated
         // endpoint when opened, so a page load (and the status poll) never builds all five at once.
@@ -127,11 +103,10 @@ class NroShopController extends Controller
                 'character_name' => $a->character_name, 'last_synced_at' => $a->last_synced_at, 'latest_snapshot_id' => $a->latest_snapshot_id,
                 'server_id' => $a->server_id, 'server_game_id' => $a->server_game_id, 'delivery_map' => $a->delivery_map, 'delivery_zone' => $a->delivery_zone, 'wait_minutes' => $a->wait_minutes,
                 'delivery_zone_mode' => $a->delivery_zone_mode,
-                'snapshotFailures' => (int)$a->snapshot_failures, 'publishStatus' => $a->publish_status, 'publishError' => $a->publish_error, 'publishConfig' => $a->publish_config,
-                'loginSaleBlocked' => (bool)$a->login_sale_blocked, 'shop_hidden' => $a->shop_hidden, 'status' => $a->status, 'nick' => $this->nickSummary($nicks->get($a->id)),
+                'snapshotFailures' => (int)$a->snapshot_failures, 'publishStatus' => $a->publish_status, 'publishError' => $a->publish_error,
+                'loginSaleBlocked' => (bool)$a->login_sale_blocked, 'shop_hidden' => $a->shop_hidden, 'status' => $a->status,
                 'listingCounts' => $caps['listings'] ? ['total' => (int) ($listingCounts->get($a->id)?->total ?? 0), 'active' => (int) ($listingCounts->get($a->id)?->active ?? 0)] : null,
             ]) : [],
-            'categories' => $categories->where('template', 'default')->where('status', 'active')->get(['categories.id', 'categories.name']),
             'canReconcile' => $caps['reconcile'],
         ]);
     }
@@ -139,13 +114,13 @@ class NroShopController extends Controller
     /** Counts for the header cards; also the payload the page polls instead of reloading everything. */
     private function stats(Request $r, $ownedIds): array
     {
-        $accounts = NroAccount::whereNotNull('usage_type');
+        $accounts = NroAccount::where('usage_type', 'warehouse');
         if (!$r->user()->canViewAllAdminData()) $accounts->where('user_id', $r->user()->id);
-        $byUsage = (clone $accounts)->selectRaw('usage_type, COUNT(*) as total')->groupBy('usage_type')->pluck('total', 'usage_type');
+        $total = (clone $accounts)->count();
         $jobs = DB::table('nro_worker_jobs')->whereIn('account_id', clone $ownedIds)
             ->whereIn('status', ['queued', 'processing', 'review'])->selectRaw('status, COUNT(*) as total')->groupBy('status')->pluck('total', 'status');
 
-        return ['total' => (int) $byUsage->sum(), 'nick' => (int) ($byUsage['nick'] ?? 0), 'warehouse' => (int) ($byUsage['warehouse'] ?? 0),
+        return ['total' => $total, 'warehouse' => $total,
             'attention' => (clone $accounts)->where(fn($q)=>$q->where('login_sale_blocked',true)->orWhereIn('publish_status', ['needs_attention', 'scan_failed', 'publish_failed', 'login_blocked']))->count(),
             'reviewJobs' => (int) ($jobs['review'] ?? 0), 'activeJobs' => (int) (($jobs['queued'] ?? 0) + ($jobs['processing'] ?? 0)),
             'openOrders' => DB::table('item_orders')->whereIn('account_id', clone $ownedIds)->whereNotIn('status', ['completed', 'refunded'])->count(),
@@ -280,59 +255,21 @@ class NroShopController extends Controller
         return response()->json(['ok'=>true]);
     }
 
-    public function updateAccount(Request $r, int $id)
-    {
-        $a = $this->account($r, $id);
-        $v = $r->validate(['username' => 'required|string|max:141', 'password' => 'nullable|string|max:64',
-            'serverId' => 'required|integer|exists:servers,id', 'serverGameId' => 'required|integer|exists:server_game_login,id']);
-        $v['username'] = trim($v['username']);
-        NroShopService::require($v['username'] !== '', 'Tài khoản không được để trống.');
-        DB::transaction(function () use ($r, $id, $v) {
-            $this->requireAvailableRegistration($v['username'], (int) $v['serverGameId'], $id);
-            $a = NroAccount::whereKey($id)->lockForUpdate()->firstOrFail();
-            NroShopService::require($a->usage_type === 'nick' && $a->status === 'active', 'Chỉ sửa acc bán nick chưa bán, đang hoạt động.');
-            NroShopService::require(!DB::table('nro_worker_jobs')->where('account_id', $id)->whereIn('status', ['queued','processing','review'])->exists(), 'Chờ công việc tool hoặc đối soát kết thúc trước khi sửa acc.');
-            $nick = Nick::withoutUserOwnedScope()->where('game_account_id', $id)->lockForUpdate()->first();
-            if ($nick) {
-                $this->checkLinkedNick($r, $a, $nick);
-                NroShopService::require(in_array($nick->status, ['not_sold','deleted']), 'Tin đã có lịch sử bán/hoàn trả, không được sửa để mở lại.');
-                $this->nickCategory($r, $nick->category_id);
-            }
-            $config = $a->publish_config ?? [];
-            if ($nick) $config = array_merge($config, ['categoryId' => $nick->category_id, 'price' => (int) $nick->price, 'description' => $nick->description, 'attributeSelections' => [], 'resumeNickId' => $nick->id]);
-            NroShopService::require(!empty($config['categoryId']), 'Cần cấu hình danh mục trước khi sửa và đăng lại.');
-            $this->nickCategory($r, (int) $config['categoryId']);
-            abort_unless($r->user()->can('nicks.manage') || (!$nick && $r->user()->can('nicks.create')), 403);
-            $a->update(['account_name' => $v['username'], 'game_password' => $v['password'] ?? $a->game_password,
-                'server' => 'login'.$v['serverGameId'], 'server_game_id' => $v['serverGameId'], 'server_id' => $v['serverId'],
-                'latest_snapshot_id' => null, 'last_synced_at' => null, 'character_name' => null,
-                'auto_publish' => true, 'publish_config' => $config, 'publish_status' => 'waiting_snapshot', 'publish_error' => null]);
-            if ($nick) { $nick->forceFill(['status' => 'deleted', 'account_name' => $a->account_name, 'snapshot_id' => null])->save(); }
-            DB::table('nro_worker_jobs')->insert(['account_id' => $id, 'type' => 'snapshot', 'status' => 'queued', 'created_at' => now(), 'updated_at' => now()]);
-        });
-        ApiCache::clearGroups(['public:nick', 'public:nro-shop:listings']);
-        return response()->json(['ok' => true]);
-    }
-
     public function importAccounts(Request $r, \App\Services\NroAccountImport $import)
     {
         $v = $r->validate(['text' => 'required|string|max:1048576', 'mode' => 'required|in:preview,import']);
         return response()->json($import->run($r->user(), $v['text'], $v['mode'] === 'import'))->header('Cache-Control', 'no-store');
     }
 
-    private function requireAvailableRegistration(string $username, int $serverGameId, ?int $exceptId = null): void
-    {
-        app(\App\Services\NroAccountRegistration::class)->available($username, $serverGameId, $exceptId);
-    }
     public function detail(Request $r, int $id)
     {
         $a = $this->account($r, $id);
         abort_unless($r->user()->can('nro-accounts.view') || $r->user()->can('nro-accounts.manage')
-            || ($a->usage_type === 'nick' ? ($r->user()->can('nicks.create') || $r->user()->can('nicks.manage')) : $r->user()->can('item-listings.manage')), 403);
+            || $r->user()->can('item-listings.manage'), 403);
         $snapshot = NroAccountSnapshot::find($a->latest_snapshot_id);
         $allocated = NroListingStock::allocated($id); $policy = NroListingStock::policy();
         $sellerPolicy = NroSellerPolicy::read((int)$a->user_id);
-        return response()->json(['publishConfig' => $a->publish_config, 'snapshotFailures' => (int)$a->snapshot_failures, 'publishStatus' => $a->publish_status, 'publishError' => $a->publish_error, 'status' => $a->status, 'latestSnapshotId' => $a->latest_snapshot_id, 'nick' => $this->nickSummary($this->linkedNick($a->id)),
+        return response()->json(['snapshotFailures' => (int)$a->snapshot_failures, 'publishStatus' => $a->publish_status, 'publishError' => $a->publish_error, 'status' => $a->status, 'latestSnapshotId' => $a->latest_snapshot_id,
             'snapshot' => $snapshot ? ['data' => $snapshot->data_json, 'completeness' => $snapshot->completeness_json, 'summary' => $snapshot->summary_json] : null,
             'inventory' => DB::table('nro_inventory_items')->where('account_id', $id)->where('quantity', '>', 0)->orderBy('id')->get()->filter(fn($i)=>NroSellerPolicy::allows(json_decode($i->item_json,true),$sellerPolicy,$policy))->values()->map(fn ($i) => [
                 'id' => $i->id, 'quantity' => $i->quantity, 'reserved' => $i->reserved, 'listed' => (int) ($allocated[$i->id] ?? 0),
@@ -456,7 +393,7 @@ class NroShopController extends Controller
             })->exists(),'Dừng phiên tool và chờ quyền giữ phiên hết hạn. Nếu còn đối soát, xác nhận đã dừng phiên cũ trước khi sửa mật khẩu.');
             $updates = ['game_password' => $v['password'], 'snapshot_failures'=>0];
             if ($a->publish_status === 'login_blocked') {
-                $updates['publish_status'] = $a->usage_type === 'nick' && $a->auto_publish ? 'waiting_snapshot' : null;
+                $updates['publish_status'] = null;
                 $updates['publish_error'] = null;
             }
             if ($a->login_sale_blocked) {
@@ -466,7 +403,6 @@ class NroShopController extends Controller
                 DB::table('nro_worker_jobs')->insert(['account_id'=>$a->id,'type'=>'snapshot','status'=>'queued','created_at'=>now(),'updated_at'=>now()]);
             }
             $a->update($updates);
-            Nick::withoutUserOwnedScope()->where('game_account_id', $a->id)->where('status', 'not_sold')->update(['account_password' => AccountEncrypt::encrypt($v['password'])]);
         });
         ApiCache::clearGroups(['public:nick', 'public:nro-shop:listings']);
         return response()->json(['ok' => true]);
@@ -480,74 +416,11 @@ class NroShopController extends Controller
             NroShopService::require(!Nick::withoutUserOwnedScope()->where('game_account_id', $a->id)->where('status', 'sold')->exists(), 'Nick đã bán, không được đăng nhập lại.');
             NroShopService::require(!DB::table('nro_worker_jobs')->where('account_id', $a->id)->whereIn('status', ['queued', 'processing', 'review'])->exists(), 'Acc đã có công việc hoặc đang chờ đối soát.');
             $a->update(['snapshot_failures' => 0]);
-            $a->update(['publish_status' => $a->auto_publish ? 'waiting_snapshot' : null, 'publish_error' => null]);
+            $a->update(['publish_status' => 'waiting_snapshot', 'publish_error' => null]);
             DB::table('nro_worker_jobs')->insert(['account_id' => $a->id, 'type' => 'snapshot', 'status' => 'queued', 'created_at' => now(), 'updated_at' => now()]);
         });
         ApiCache::clearGroups(['public:nick', 'public:nro-shop:listings']);
         return response()->json(['ok' => true]);
-    }
-    private function nickCategory(Request $r, int $id): Category
-    {
-        $category = Category::findOrFail($id);
-        abort_unless($category->template === 'default' && $category->status === 'active' && ($r->user()->canViewAllAdminData() || $r->user()->categories()->where('categories.id', $category->id)->wherePivot('can_post', true)->exists()), 403);
-        return $category;
-    }
-
-    private function checkLinkedNick(Request $r, NroAccount $account, Nick $nick): void
-    {
-        abort_unless($r->user()->can('nicks.manage'), 403);
-        abort_unless($nick->user_id === $account->user_id && ($r->user()->canViewAllAdminData() || $nick->user_id === $r->user()->id), 403);
-        NroShopService::require(in_array($nick->status, ['not_sold', 'deleted']) && $nick->account_name === $account->account_name, 'Nick phải chưa bán và khớp tài khoản.');
-    }
-
-    public function draftNickAttributes(Request $r, NroNickAttributeService $attributes)
-    {
-        $v = $r->validate(['categoryId' => 'required|integer|exists:categories,id', 'serverId' => 'nullable|integer|exists:servers,id']);
-        return response()->json($attributes->preview(new NroAccount(['server_id' => $v['serverId'] ?? null]), $this->nickCategory($r, $v['categoryId'])));
-    }
-
-    public function nickAttributes(Request $r, int $id, NroNickAttributeService $attributes)
-    {
-        $a = $this->account($r, $id);
-        $v = $r->validate(['categoryId' => 'required|integer|exists:categories,id', 'nickId' => 'nullable|integer']);
-        $category = $this->nickCategory($r, $v['categoryId']);
-        NroShopService::require($a->usage_type === 'nick' && (bool) $a->latest_snapshot_id, 'Cần acc bán nick đã lấy snapshot.');
-        $nick = isset($v['nickId']) ? Nick::withoutUserOwnedScope()->findOrFail($v['nickId']) : null;
-        if ($nick) $this->checkLinkedNick($r, $a, $nick);
-        return response()->json($attributes->preview($a, $category, $nick))->header('Cache-Control', 'no-store');
-    }
-
-    public function publishNick(Request $r, int $id, NroNickAttributeService $attributes)
-    {
-        $a = $this->account($r, $id);
-        $v = $r->validate(['categoryId' => 'required|integer|exists:categories,id', 'price' => 'required|integer|min:1|max:9999999999', 'description' => 'nullable|string|max:10000', 'nickId' => 'nullable|integer',
-            'snapshotId' => 'sometimes|required|integer', 'attributeSelections' => 'sometimes|array|max:100', 'attributeSelections.*' => 'nullable|integer']);
-        $category = $this->nickCategory($r, $v['categoryId']);
-        $nick = DB::transaction(function () use ($a, $v, $r, $category, $attributes) {
-            $a = NroAccount::whereKey($a->id)->lockForUpdate()->firstOrFail();
-            NroShopService::require($a->usage_type === 'nick' && (bool) $a->latest_snapshot_id, 'Cần acc bán nick đã lấy snapshot.');
-            NroShopService::require($a->status === 'active', 'Acc đã bán hoặc ngừng hoạt động, không được đăng bán.');
-            NroShopService::require(!DB::table('nro_worker_jobs')->where('account_id', $a->id)->whereIn('status', ['queued', 'processing', 'review'])->exists(), 'Chờ tool xử lý xong trước khi đăng nick.');
-            $nick = isset($v['nickId']) ? Nick::withoutUserOwnedScope()->whereKey($v['nickId'])->lockForUpdate()->firstOrFail() : new Nick;
-            if ($nick->exists) {
-                $this->checkLinkedNick($r, $a, $nick);
-            }
-            $duplicates = Nick::withoutUserOwnedScope()->where('game_account_id', $a->id);
-            if ($nick->exists) $duplicates->where('id', '!=', $nick->id);
-            NroShopService::require(!$duplicates->exists(), 'Acc đã liên kết với tin bán khác.');
-            $preview = $attributes->preview($a, $category, $nick->exists ? $nick : null);
-            NroShopService::require(!isset($v['snapshotId']) || (int) $v['snapshotId'] === (int) $preview['snapshotId'], 'Snapshot đã thay đổi. Mở lại form để kiểm tra thuộc tính trước khi đăng.');
-            $nick->forceFill(['game_account_id' => $a->id, 'snapshot_id' => $a->latest_snapshot_id, 'user_id' => $a->user_id,
-                'category_id' => $v['categoryId'], 'account_name' => $a->account_name, 'account_password' => AccountEncrypt::encrypt($a->game_password),
-                'price' => $v['price'], 'description' => $v['description'] ?? '', 'status' => 'not_sold', 'listing_type' => $nick->listing_type ?? 'normal']);
-            $nick->save();
-            $attributes->sync($nick, $preview, $v['attributeSelections'] ?? null);
-            app(\App\Services\NroAutoPublishService::class)->attachImages($a, $nick);
-            $a->update(['auto_publish' => false, 'publish_status' => 'published', 'publish_error' => null]);
-            return $nick;
-        });
-        ApiCache::clearGroups(['public:nick', 'public:nro-shop:listings']);
-        return response()->json(['id' => $nick->id]);
     }
     public function accountListings(Request $r, int $id, NroShopService $shop)
     {
@@ -637,7 +510,7 @@ class NroShopController extends Controller
             'delivery_zone_mode' => 'sometimes|required|in:auto,fixed',
             'delivery_map' => 'required|integer|min:0|max:255', 'delivery_zone' => 'required|integer|min:0|max:255', 'wait_minutes' => 'required|integer|min:1|max:60']);
         DB::transaction(function () use ($a, $v) {
-            $this->requireAvailableRegistration($a->account_name, (int) $v['server_game_id'], $a->id);
+            app(\App\Services\NroAccountRegistration::class)->available($a->account_name, (int) $v['server_game_id'], $a->id);
             $a = NroAccount::whereKey($a->id)->lockForUpdate()->firstOrFail();
             NroShopService::require($a->status === 'active', 'Acc đã bán hoặc ngừng hoạt động, không được đổi cấu hình.');
             NroShopService::require(!DB::table('nro_worker_jobs')->where('account_id', $a->id)->whereIn('status', ['queued','processing','review'])->exists(), 'Chờ tool kết thúc trước khi đổi cấu hình.');

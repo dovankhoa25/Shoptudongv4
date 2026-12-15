@@ -5,15 +5,14 @@ import { router } from '@inertiajs/react';
 
 export const accountAutoBase = '/admin/games/accounts/auto';
 export const captureLabels: Record<string, string> = {
-    mid: 'Acc tầm trung', newborn: 'Acc sơ sinh', items: 'Đăng đồ', event_items: 'Acc vật phẩm sự kiện',
+    mid: 'Acc tầm trung', newborn: 'Acc sơ sinh', items: 'Bán đồ', event_items: 'Acc vật phẩm sự kiện',
 };
 export interface AutoCategory {
-    id: number; name: string; auto_capture_type?: string | null;
-    auto_server_game_id?: number | null; auto_server_id?: number | null; auto_server_index?: number | null;
+    id: number; name: string; capture_type: string;
 }
 export interface AutoConfig {
     categories: AutoCategory[];
-    loginServers: { id: number; name: string; ip: string; port: number }[];
+    loginServers: { id: number; name: string; ip: string; port: number | string; server_id: number | null; display_server_name: string | null; available: boolean }[];
     servers: { id: number; name: string; name_view?: string }[];
 }
 interface AutoJob {
@@ -26,13 +25,13 @@ interface AutoJob {
 interface AutoPage { data: AutoJob[]; current_page: number; total: number; per_page: number; last_page: number; }
 interface Draft {
     account_name: string; account_password?: string; price: number; description?: string;
-    category_id: number; future_chest?: boolean;
+    category_id: number; server_game_id: number; future_chest?: boolean;
 }
 const emptyPage: AutoPage = { data: [], current_page: 1, total: 0, per_page: 20, last_page: 1 };
 const activeStates = ['queued', 'processing', 'capturing', 'uploading'];
 const editableStates = ['waiting_retry', 'rejected', 'failed'];
 const statuses: Record<string, { label: string; color: string }> = {
-    queued: { label: 'Chờ QLTK', color: 'default' },
+    queued: { label: 'Chờ web_auto', color: 'default' },
     processing: { label: 'Đang xử lý', color: 'processing' },
     capturing: { label: 'Đang chụp ảnh', color: 'processing' },
     uploading: { label: 'Đang tải ảnh', color: 'processing' },
@@ -57,8 +56,9 @@ function CaptureFields({ config, editing = false, disabled = false }: { config: 
     const form = Form.useFormInstance();
     const categoryId = Form.useWatch('category_id', form);
     const category = config.categories.find(item => item.id === categoryId);
-    const loginServer = config.loginServers.find(item => item.id === category?.auto_server_game_id);
-    const profile = category?.auto_capture_type;
+    const loginId = Form.useWatch('server_game_id', form);
+    const loginServer = config.loginServers.find(item => item.id === loginId);
+    const profile = category?.capture_type;
     useEffect(() => { if (category && profile !== 'mid') form.setFieldValue('future_chest', false); }, [category, profile, form]);
     return <>
         <div className="grid grid-cols-1 gap-x-4 md:grid-cols-2">
@@ -71,7 +71,13 @@ function CaptureFields({ config, editing = false, disabled = false }: { config: 
             </Form.Item>
             <Form.Item name="category_id" label="Danh mục" rules={[{ required: true, message: 'Chọn danh mục đăng acc.' }]}>
                 <Select showSearch optionFilterProp="label" disabled={disabled} placeholder="Chọn danh mục"
-                    options={config.categories.map(item => ({ value: item.id, label: item.name }))} />
+                    notFoundContent="Không có danh mục được phép đăng tự động"
+                    options={config.categories.map(item => ({ value: item.id, label: '#' + item.id + ' · ' + item.name }))} />
+            </Form.Item>
+            <Form.Item name="server_game_id" label="Server đăng nhập game" rules={[{ required: true, message: 'Chọn server đăng nhập của acc.' }]}>
+                <Select showSearch optionFilterProp="label" disabled={disabled} placeholder="Chọn server acc đang chơi"
+                    options={config.loginServers.map(item => ({ value: item.id, disabled: !item.available,
+                        label: item.name + ' → ' + (item.display_server_name || 'Chưa liên kết server hiển thị') + (item.available ? '' : ' · Chưa sẵn sàng') }))} />
             </Form.Item>
             <Form.Item name="price" label="Giá bán" rules={[{ required: true, type: 'number', min: 1, message: 'Nhập giá bán từ 1đ.' }]}>
                 <InputNumber<number> className="w-full" min={1} max={9999999999} precision={0} addonAfter="đ" disabled={disabled}
@@ -84,14 +90,12 @@ function CaptureFields({ config, editing = false, disabled = false }: { config: 
         </Form.Item>
         {category && <div className="mb-4 text-sm text-slate-600 dark:text-slate-300">
             Kiểu chụp: <strong>{captureLabels[profile || ''] || 'Chưa cấu hình'}</strong>
-            {' · '}Server: <strong>{loginServer?.name || 'Chưa cấu hình'}</strong>
+            {loginServer && <>{' · '}Hiển thị trên tin bán: <strong>{loginServer.display_server_name || 'Chưa liên kết'}</strong></>}
         </div>}
-        {category && (!profile || !loginServer) && <Alert className="mb-4" type="warning" showIcon
-            message="Danh mục chưa đủ cấu hình chụp tự động. Admin cần chọn kiểu chụp và server trong cấu hình danh mục." />}
         <Form.Item name="future_chest" valuePropName="checked" className="mb-1">
             <Checkbox disabled={disabled || profile !== 'mid'}>Chụp thêm rương tương lai</Checkbox>
         </Form.Item>
-        <p className="mb-4 text-xs text-slate-500">Chỉ áp dụng với acc tầm trung. QLTK chỉ đi tương lai khi nhiệm vụ từ #25 trở lên.</p>
+        <p className="mb-4 text-xs text-slate-500">Chỉ áp dụng với acc tầm trung. web_auto chỉ đi tương lai khi nhiệm vụ từ #25 trở lên.</p>
     </>;
 }
 
@@ -173,7 +177,7 @@ export default function AutoAccountPublish() {
     const startEdit = (item: AutoJob) => {
         setEditing(item);
         editForm.setFieldsValue({ account_name: item.account_name, account_password: '', category_id: item.category_id,
-            price: Number(item.price), description: item.description || '', future_chest: item.future_chest });
+            server_game_id: item.server_game_id || undefined, price: Number(item.price), description: item.description || '', future_chest: item.future_chest });
     };
     const saveEdit = async (values: Draft) => {
         if (!editing) return;
@@ -186,8 +190,8 @@ export default function AutoAccountPublish() {
     };
 
     return <div className="space-y-5">
-        <Alert type="info" showIcon message="QLTK tự đăng nhập, chụp ảnh và đăng bán theo danh mục."
-            description="QLTK thử lần lượt proxy, sau đó IP máy. Hết đường kết nối sẽ chờ bạn đăng lại. Sai mật khẩu hoặc chưa tạo nhân vật được giữ ở danh sách admin, không đưa lên shop." />
+        <Alert type="info" showIcon message="web_auto tự đăng nhập, chụp ảnh và đăng bán theo danh mục."
+            description="Chọn danh mục và server đăng nhập. Kiểu chụp và server hiển thị trên tin sẽ được chọn tự động. Hành tinh và cải trang lấy theo dữ liệu game." />
         <Card title="Thêm acc đăng tự động" loading={loading}>
             {configError && <Alert className="mb-4" type="warning" showIcon message={configError} />}
             <Form form={form} layout="vertical" initialValues={{ future_chest: false }} onFinish={submit}>
@@ -205,6 +209,10 @@ export default function AutoAccountPublish() {
                 columns={[
                     { title: 'Tài khoản', dataIndex: 'account_name', key: 'account', render: (value: string, item) => <><strong>{value}</strong><div className="text-xs text-slate-500">#{item.id}</div></> },
                     { title: 'Danh mục / Giá', key: 'category', render: (_, item) => <>{item.categoryName || config.categories.find(c => c.id === item.category_id)?.name || `#${item.category_id}`}<div>{Number(item.price).toLocaleString('vi-VN')}đ</div></> },
+                    { title: 'Server', key: 'server', render: (_, item) => <>
+                        <div>{config.loginServers.find(s => s.id === item.server_game_id)?.name || ('#' + item.server_game_id)}</div>
+                        <div className="text-xs text-slate-500">Tin bán: {config.servers.find(s => s.id === item.server_id)?.name_view || config.servers.find(s => s.id === item.server_id)?.name || ('#' + item.server_id)}</div>
+                    </> },
                     { title: 'Trạng thái', key: 'status', render: (_, item) => <><Tag color={statuses[item.status]?.color || 'default'}>{statuses[item.status]?.label || item.status}</Tag>
                         {item.future_chest && <div className="mt-1 text-xs text-slate-500">Có chọn rương tương lai</div>}
                         {(item.error_message || item.progress_message || item.message || item.error_code) && <div className="mt-2 max-w-sm text-sm text-slate-600 dark:text-slate-300">{item.error_message || failures[item.error_code || ''] || item.progress_message || item.message || item.error_code}</div>}
@@ -212,7 +220,7 @@ export default function AutoAccountPublish() {
                     { title: 'Thao tác', key: 'actions', render: (_, item) => <Space wrap>
                         {editableStates.includes(item.status) && <>
                             <Button disabled={busy !== null} onClick={() => startEdit(item)}>Sửa thông tin</Button>
-                            <Popconfirm title="Đăng lại acc này?" description="QLTK sẽ kiểm tra lại đăng nhập và chụp bộ ảnh mới." okText="Đăng lại" cancelText="Hủy" onConfirm={() => retry(item)}>
+                            <Popconfirm title="Đăng lại acc này?" description="web_auto sẽ kiểm tra lại đăng nhập và chụp bộ ảnh mới." okText="Đăng lại" cancelText="Hủy" onConfirm={() => retry(item)}>
                                 <Button loading={busy === item.id} disabled={busy !== null}>Đăng lại</Button>
                             </Popconfirm>
                         </>}

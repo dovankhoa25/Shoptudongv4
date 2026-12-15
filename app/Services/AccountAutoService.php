@@ -2,7 +2,7 @@
 
 namespace App\Services;
 
-use App\Models\{AccountAutoJob, Category, Nick, User};
+use App\Models\{AccountAutoJob, Category, Nick, ServerGameLogin, User};
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\{DB, Storage, Validator};
 use Illuminate\Support\Str;
@@ -10,7 +10,8 @@ use Illuminate\Validation\ValidationException;
 
 class AccountAutoService
 {
-    public const TYPES = ['mid', 'newborn', 'items', 'event_items'];
+    // These are existing catalog IDs. Never accept the capture profile from the browser.
+    public const TYPES = [1 => 'mid', 2 => 'newborn', 10 => 'items', 21 => 'event_items'];
     public const LEASE_MINUTES = 3;
     public const MAX_IMAGES = 200;
     public const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -19,16 +20,19 @@ class AccountAutoService
     {
         $category = Category::findOrFail($id);
         app(NickPublicationService::class)->assertCanPost($user, $category);
-        if ($category->status !== 'active' || !in_array($category->auto_capture_type, self::TYPES, true) || !$category->auto_server_game_id || !$category->auto_server_id) {
-            throw ValidationException::withMessages(['category_id' => 'Danh mục chưa cấu hình kiểu chụp và server mặc định. Hãy sửa danh mục trước khi đăng tự động.']);
-        }
-        $endpoint = DB::table('server_game_login')->where('id', $category->auto_server_game_id)->first();
-        if (!$endpoint || DB::table('server_game_login')->where('id', $category->auto_server_game_id)->count() !== 1
-            || !trim((string) $endpoint->ip) || (int) $endpoint->port < 1 || (int) $endpoint->port > 65535
-            || !DB::table('servers')->where('id', $category->auto_server_id)->where('status', true)->exists()) {
-            throw ValidationException::withMessages(['category_id' => 'Server mặc định của danh mục chưa hợp lệ hoặc đã ngừng hoạt động.']);
+        if ($category->status !== 'active' || !isset(self::TYPES[$category->id])) {
+            throw ValidationException::withMessages(['category_id' => 'Danh mục này không hỗ trợ đăng tự động. Vui lòng chọn lại danh mục.']);
         }
         return $category;
+    }
+
+    public function loginServer(int $id): ServerGameLogin
+    {
+        $rows = ServerGameLogin::with('displayServer')->where('id', $id)->get();
+        $server = $rows->first();
+        if ($rows->count() !== 1 || !$server?->canAutoPublish())
+            throw ValidationException::withMessages(['server_game_id' => 'Server đăng nhập chưa có IP/port hợp lệ, chưa liên kết server hiển thị hoặc server hiển thị đang tắt. Nhờ admin kiểm tra cấu hình server game.']);
+        return $server;
     }
 
     public function input(User $user, array $data, bool $editing = false): array
@@ -40,16 +44,19 @@ class AccountAutoService
             'price' => 'required|integer|min:1|max:9999999999',
             'description' => 'nullable|string|max:10000', 'category_id' => 'required|integer|exists:categories,id',
             'future_chest' => 'sometimes|boolean',
+            'server_game_id' => 'required|integer|exists:server_game_login,id',
         ])->validate();
         $v['account_name'] = trim($v['account_name']);
         if ($v['account_name'] === '') throw ValidationException::withMessages(['account_name' => 'Nhập tài khoản game.']);
         // Preserve the exact password, including spaces; never trim or normalize it.
         $category = $this->category($user, (int) $v['category_id']);
-        if (($v['future_chest'] ?? false) && $category->auto_capture_type !== 'mid')
+        $server = $this->loginServer((int) $v['server_game_id']);
+        if (($v['future_chest'] ?? false) && self::TYPES[$category->id] !== 'mid')
             throw ValidationException::withMessages(['future_chest' => 'Chụp rương tương lai chỉ dùng cho acc tầm trung.']);
         return [...$v, 'description' => $v['description'] ?? '', 'future_chest' => (bool) ($v['future_chest'] ?? false),
-            'capture_type' => $category->auto_capture_type, 'server_game_id' => $category->auto_server_game_id,
-            'server_id' => $category->auto_server_id, 'server_index' => $category->auto_server_index ?: 1];
+            'capture_type' => self::TYPES[$category->id], 'server_game_id' => $server->id,
+            // Compatibility field for tool 1.4; its socket uses the explicit IP/port.
+            'server_id' => $server->server_id, 'server_index' => 1];
     }
 
     public function activeKey(User $user, array $v): string
@@ -67,7 +74,8 @@ class AccountAutoService
             if ($existing) {
                 abort_unless($existing->account_name === $v['account_name'] && $existing->account_password === $v['account_password']
                     && (int) $existing->category_id === (int) $v['category_id'] && (int) $existing->price === (int) $v['price']
-                    && $existing->description === $v['description'] && $existing->future_chest === $v['future_chest'], 409, 'Mã yêu cầu đã dùng với nội dung khác.');
+                    && $existing->description === $v['description'] && $existing->future_chest === $v['future_chest']
+                    && (int) $existing->server_game_id === (int) $v['server_game_id'] && (int) $existing->server_id === (int) $v['server_id'], 409, 'Mã yêu cầu đã dùng với nội dung khác.');
                 return $existing;
             }
             $key = $this->activeKey($user, $v);
@@ -102,13 +110,10 @@ class AccountAutoService
         $owner = User::find($job->user_id);
         if (!$owner) throw ValidationException::withMessages(['account' => 'Người đăng không còn tồn tại.']);
         $category = $this->category($owner, $job->category_id);
-        if ($category->auto_capture_type !== $job->capture_type
-            || (int) $category->auto_server_game_id !== (int) $job->server_game_id
-            || (int) $category->auto_server_id !== (int) $job->server_id
-            || (int) ($category->auto_server_index ?: 1) !== (int) $job->server_index)
-            throw ValidationException::withMessages(['category_id' => 'Cấu hình danh mục thay đổi. Hãy cập nhật và đăng lại.']);
-
-        return DB::table('server_game_login')->where('id', $job->server_game_id)->first();
+        $endpoint = $this->loginServer((int) $job->server_game_id);
+        if (self::TYPES[$category->id] !== $job->capture_type || (int) $endpoint->server_id !== (int) $job->server_id)
+            throw ValidationException::withMessages(['server_game_id' => 'Kiểu chụp hoặc liên kết server đã thay đổi. Hãy cập nhật và đăng lại.']);
+        return $endpoint;
     }
 
     public function phase(AccountAutoJob $job, ?string $phase): void
@@ -137,6 +142,7 @@ class AccountAutoService
     public function receipt(AccountAutoJob $job): array
     {
         return ['id' => $job->id, 'status' => $job->status, 'phase' => $job->phase, 'nickId' => $job->nick_id,
+            'imageBatchVersion' => 1, 'imageBatchMaxBytes' => AccountAutoImages::limit(),
             'errorCode' => $job->error_code, 'errorMessage' => $job->error_message];
     }
 
@@ -154,17 +160,23 @@ class AccountAutoService
         if ($job->future_chest && $job->capture_type === 'mid' && (int) ($snapshot['taskId'] ?? -1) >= 25)
             abort_unless(($manifest['futureChestStatus'] ?? null) === 'read', 422, 'Chưa chụp được rương tương lai đã yêu cầu.');
         $uploads = $manifest['uploadImages'] ?? [];
-        abort_unless(is_array($uploads) && count($uploads) >= 1 && count($uploads) <= self::MAX_IMAGES
-            && ($uploads[0]['role'] ?? null) === 'main' && ($uploads[0]['path'] ?? null) === 'avatar.png'
+        abort_unless(is_array($uploads) && array_is_list($uploads) && count($uploads) >= 1 && count($uploads) <= self::MAX_IMAGES
+            && array_is_list($v['imageIds'])
             && count($uploads) === count($v['imageIds']) && count(array_unique($v['imageIds'])) === count($v['imageIds']), 422, 'Danh sách ảnh đăng chưa đầy đủ hoặc bị lặp.');
         // Draft photos use the same Media table as manual listings, on a private disk
         // until the normal Nick/images publication path accepts the entire gallery.
         $images = $job->media()->where('collection_name', 'capture-images')
             ->where('custom_properties->capture_lease_token', $job->lease_token)->get()->keyBy('id');
+        // Position zero in the ordered manifest is the cover, independent of filename and transfer order.
+        abort_unless($images->count() === count($uploads), 422, 'Bộ ảnh chưa đủ.');
         foreach ($v['imageIds'] as $position => $id) {
+            $entry = $uploads[$position];
+            $path = $entry['path'] ?? null;
+            abort_unless(is_string($path) && (!isset($entry['order']) || $entry['order'] === $position + 1)
+                && !preg_match('~(^/|\\\\|(?:^|/)(?:\.\.?|parts)(?:/|$))~i', $path), 422, 'Thứ tự hoặc đường dẫn ảnh không hợp lệ.');
             $image = $images->get($id);
             abort_unless($image && (int) $image->getCustomProperty('position') === $position
-                && basename((string) ($uploads[$position]['path'] ?? '')) === $image->file_name
+                && AccountAutoImages::fileName(basename($path)) === $image->file_name
                 && $image->disk === 'nick-staging' && Storage::disk($image->disk)->exists($image->getPathRelativeToRoot()),
                 422, 'Ảnh còn thiếu, sai thứ tự hoặc thuộc lượt xử lý cũ.');
         }
@@ -175,11 +187,16 @@ class AccountAutoService
     {
         $owner = User::findOrFail($job->user_id);
         $category = $this->category($owner, $job->category_id);
-        abort_unless($category->auto_capture_type === $job->capture_type && (int) $category->auto_server_game_id === (int) $job->server_game_id
-            && (int) $category->auto_server_id === (int) $job->server_id, 422, 'Cấu hình danh mục đã thay đổi. Yêu cầu đăng lại.');
+        $endpoint = $this->loginServer((int) $job->server_game_id);
+        abort_unless(self::TYPES[$category->id] === $job->capture_type && (int) $endpoint->server_id === (int) $job->server_id,
+            422, 'Kiểu chụp hoặc liên kết server đã thay đổi. Yêu cầu đăng lại.');
         [$uploads, $images] = $this->validateSuccess($job, $v);
         abort_if(Nick::withoutUserOwnedScope()->where('user_id', $job->user_id)->where('category_id', $job->category_id)
-            ->where('account_name', $job->account_name)->where('status', 'not_sold')->lockForUpdate()->exists(), 409, 'Acc đã có tin đang bán.');
+            ->where('account_name', $job->account_name)->where('status', 'not_sold')
+            // A category can now contain the same username on different login servers.
+            // Keep the conservative duplicate guard for manual listings with no known server.
+            ->whereNotIn('id', AccountAutoJob::whereNotNull('nick_id')->where('server_game_id', '!=', $job->server_game_id)->select('nick_id'))
+            ->lockForUpdate()->exists(), 409, 'Acc đã có tin đang bán.');
         $snapshot = $this->snapshot($v['snapshot']);
         $listings = app(NickListingService::class);
         $nick = $listings->create(['user_id' => $job->user_id, 'category_id' => $job->category_id,
@@ -193,7 +210,7 @@ class AccountAutoService
         $attributes->sync($nick, $preview, null);
         foreach ($v['imageIds'] as $position => $id) {
             $source = $images->get($id);
-            $listings->copyImage($nick, $source, $position);
+            AccountAutoImages::withImageLimit(fn () => $listings->copyImage($nick, $source, $position));
         }
         $job->forceFill(['status' => 'published', 'nick_id' => $nick->id, 'manifest' => Arr::only($v['manifest'],
             ['schemaVersion', 'imageSource', 'coverMethod', 'captureType', 'characterId', 'taskId', 'futureChestStatus', 'listingReady', 'selectedItemCount', 'uploadImages']),

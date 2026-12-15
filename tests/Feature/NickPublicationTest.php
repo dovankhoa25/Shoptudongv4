@@ -59,6 +59,17 @@ class NickPublicationTest extends TestCase
         $this->seller->categories()->attach($this->category->id, ['can_post' => true]);
         $this->actingAs($this->seller);
         $this->service = app(NickPublicationService::class);
+        // Keep regression coverage for existing staged files and queued work without
+        // registering the retired endpoints on the application router in production.
+        \Illuminate\Support\Facades\Route::middleware('web')->prefix('testing/legacy-media')
+            ->controller(\App\Http\Controllers\Admin\NickPublicationController::class)->group(function () {
+                \Illuminate\Support\Facades\Route::post('media-uploads', 'upload');
+                \Illuminate\Support\Facades\Route::delete('media-uploads/{id}', 'removeUpload');
+                \Illuminate\Support\Facades\Route::get('media-publications', 'index');
+                \Illuminate\Support\Facades\Route::post('media-publications', 'store');
+                \Illuminate\Support\Facades\Route::post('media-publications/{uuid}/retry', 'retry');
+                \Illuminate\Support\Facades\Route::delete('media-publications/{uuid}', 'cancel');
+            });
     }
 
     private function payload(array $overrides = []): array
@@ -73,7 +84,7 @@ class NickPublicationTest extends TestCase
 
     private function upload(string $name = 'screen.png'): string
     {
-        return $this->postJson($this->base.'/media-uploads', ['image' => UploadedFile::fake()->image($name, 20, 20)])
+        return $this->postJson('/testing/legacy-media/media-uploads', ['image' => UploadedFile::fake()->image($name, 20, 20)])
             ->assertCreated()->json('id');
     }
 
@@ -129,7 +140,7 @@ class NickPublicationTest extends TestCase
         $first = $this->upload('cover.png');
         $second = $this->upload('detail.png');
         $payload = $this->payload(['upload_ids' => [$first, $second]]);
-        $this->postJson($this->base.'/media-publications', $payload)->assertStatus(202)->assertJsonPath('publication.ready', 0);
+        $this->postJson('/testing/legacy-media/media-publications', $payload)->assertStatus(202)->assertJsonPath('publication.ready', 0);
         $this->assertDatabaseCount('nicks', 0);
         $this->getJson('/api/categories/'.$this->category->slug.'/nicks')->assertOk()->assertJsonCount(0, 'data');
         Queue::assertPushed(ProcessNickMedia::class, fn ($job) => $job->connection === 'nick-media' && $job->queue === 'nick-media');
@@ -153,7 +164,7 @@ class NickPublicationTest extends TestCase
         }
         $this->service->processFile($first);
         $this->service->processFile($second);
-        $this->postJson($this->base.'/media-publications', $payload)->assertStatus(202)->assertJsonPath('publication.nick_id', $nick->id);
+        $this->postJson('/testing/legacy-media/media-publications', $payload)->assertStatus(202)->assertJsonPath('publication.nick_id', $nick->id);
         $this->assertDatabaseCount('nicks', 1);
         $this->assertDatabaseCount('media', 2);
         $this->service->recover();
@@ -164,10 +175,10 @@ class NickPublicationTest extends TestCase
     public function test_idempotency_rejects_changed_content_and_parallel_drafts_for_same_account(): void
     {
         $payload = $this->payload(['upload_ids' => [$this->upload()]]);
-        $this->postJson($this->base.'/media-publications', $payload)->assertStatus(202);
-        $this->postJson($this->base.'/media-publications', $payload)->assertStatus(202);
-        $this->postJson($this->base.'/media-publications', array_replace($payload, ['price' => 2]))->assertStatus(409);
-        $this->postJson($this->base.'/media-publications', array_replace($payload, ['request_id' => (string) Str::uuid()]))
+        $this->postJson('/testing/legacy-media/media-publications', $payload)->assertStatus(202);
+        $this->postJson('/testing/legacy-media/media-publications', $payload)->assertStatus(202);
+        $this->postJson('/testing/legacy-media/media-publications', array_replace($payload, ['price' => 2]))->assertStatus(409);
+        $this->postJson('/testing/legacy-media/media-publications', array_replace($payload, ['request_id' => (string) Str::uuid()]))
             ->assertUnprocessable()->assertJsonValidationErrors('account_name');
         $this->assertDatabaseCount('nick_publications', 1);
         $this->assertDatabaseCount('nick_media_files', 1);
@@ -188,7 +199,7 @@ class NickPublicationTest extends TestCase
         $this->service->processFile($urlFile->id);
         $this->assertSame('failed', $publication->fresh()->status);
         $this->assertDatabaseCount('nicks', 0);
-        $this->postJson($this->base.'/media-publications/'.$publication->uuid.'/retry')->assertOk();
+        $this->postJson('/testing/legacy-media/media-publications/'.$publication->uuid.'/retry')->assertOk();
         $this->assertSame('ready', NickMediaFile::find($first)->status);
         $image = UploadedFile::fake()->image('remote.png', 20, 20);
         $temp = tempnam(sys_get_temp_dir(), 'nick-media-test-');
@@ -227,24 +238,24 @@ class NickPublicationTest extends TestCase
         $other->assignRole('ctv')->givePermissionTo(AppPermission::NicksCreate->value);
         $other->categories()->attach($this->category->id, ['can_post' => true]);
         $this->actingAs($other);
-        $this->getJson($this->base.'/media-publications')->assertOk()->assertJsonCount(0, 'publications.data');
-        $this->postJson($this->base.'/media-publications/'.$publication->uuid.'/retry')->assertNotFound();
-        $this->deleteJson($this->base.'/media-publications/'.$publication->uuid)->assertNotFound();
-        $this->deleteJson($this->base.'/media-uploads/'.$upload)->assertNotFound();
-        $this->postJson($this->base.'/media-publications', $this->payload(['upload_ids' => [$upload]]))
+        $this->getJson('/testing/legacy-media/media-publications')->assertOk()->assertJsonCount(0, 'publications.data');
+        $this->postJson('/testing/legacy-media/media-publications/'.$publication->uuid.'/retry')->assertNotFound();
+        $this->deleteJson('/testing/legacy-media/media-publications/'.$publication->uuid)->assertNotFound();
+        $this->deleteJson('/testing/legacy-media/media-uploads/'.$upload)->assertNotFound();
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload(['upload_ids' => [$upload]]))
             ->assertUnprocessable()->assertJsonValidationErrors('upload_ids');
     }
 
     public function test_permissions_and_attribute_option_ownership_are_checked_before_acceptance(): void
     {
         $this->seller->categories()->detach();
-        $this->postJson($this->base.'/media-publications', $this->payload())->assertForbidden();
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload())->assertForbidden();
         $this->seller->categories()->attach($this->category->id, ['can_post' => true]);
         $attribute = Attribute::create(['name' => 'Server', 'status' => true]);
         $otherAttribute = Attribute::create(['name' => 'Other', 'status' => true]);
         $option = AttributeOption::create(['attribute_id' => $otherAttribute->id, 'option_value' => 'Wrong', 'status' => true]);
         $this->category->attributes()->attach($attribute);
-        $this->postJson($this->base.'/media-publications', $this->payload(['attribute_cache_json' => [
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload(['attribute_cache_json' => [
             ['attribute_id' => $attribute->id, 'option_id' => $option->id],
         ]]))->assertUnprocessable()->assertJsonValidationErrors('attribute_cache_json');
         $this->assertDatabaseCount('nick_publications', 0);
@@ -293,7 +304,7 @@ class NickPublicationTest extends TestCase
         $this->app->instance(\Illuminate\Contracts\Bus\Dispatcher::class,
             \Mockery::mock(\Illuminate\Contracts\Bus\Dispatcher::class)->shouldReceive('dispatch')
                 ->andThrow(new \RuntimeException('Redis unavailable'))->getMock());
-        $this->postJson($this->base.'/media-publications', $this->payload(['upload_ids' => [$this->upload()]]))
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload(['upload_ids' => [$this->upload()]]))
             ->assertStatus(202)->assertJsonPath('publication.status', 'pending');
         $this->assertDatabaseCount('nick_publications', 1);
         $this->assertNull(NickMediaFile::first()->queued_at);
@@ -303,20 +314,23 @@ class NickPublicationTest extends TestCase
     public function test_status_responses_never_expose_credentials_or_private_sources(): void
     {
         $this->service->submit($this->seller, $this->payload(['urls' => ['https://example.com/private-source.png']]));
-        $response = $this->getJson($this->base.'/media-publications')->assertOk();
+        $response = $this->getJson('/testing/legacy-media/media-publications')->assertOk();
         $this->assertStringNotContainsString('private-password', $response->getContent());
         $this->assertStringNotContainsString('private-source', $response->getContent());
         $this->assertStringNotContainsString('payload', $response->getContent());
     }
 
-    public function test_default_create_uses_background_upload_and_legacy_store_accepts_local_files(): void
+    public function test_manual_create_accepts_local_files_and_disables_background_routes(): void
     {
         $this->get($this->base.'/create')->assertOk()->assertInertia(fn (Assert $page) => $page
-            ->component('Admin/Nicks/Create')->where('backgroundUpload', true));
-        $this->get($this->base.'/create-background')->assertOk()->assertInertia(fn (Assert $page) => $page
-            ->component('Admin/Nicks/Create')->where('backgroundUpload', true));
+            ->component('Admin/Nicks/Create')->missing('backgroundUpload'));
+        foreach (['create-background', 'media-uploads', 'media-publications'] as $endpoint) {
+            $this->assertFalse(collect(app('router')->getRoutes()->getRoutes())
+                ->contains(fn ($route) => str_starts_with($route->uri(), 'admin/games/accounts/'.$endpoint)));
+        }
         $payload = $this->payload();
         unset($payload['request_id'], $payload['urls'], $payload['upload_ids']);
+        $this->postJson($this->base, $payload)->assertUnprocessable()->assertJsonValidationErrors('images');
         $payload['images'] = [UploadedFile::fake()->image('legacy.png', 20, 20)];
         $this->post($this->base, $payload)->assertRedirect()->assertSessionHas('success');
         $this->assertDatabaseCount('nicks', 1);
@@ -327,12 +341,12 @@ class NickPublicationTest extends TestCase
 
     public function test_new_flow_rejects_mixed_sources_excessive_images_and_non_image_uploads(): void
     {
-        $this->postJson($this->base.'/media-uploads', ['image' => UploadedFile::fake()->create('script.html', 1, 'text/html')])
+        $this->postJson('/testing/legacy-media/media-uploads', ['image' => UploadedFile::fake()->create('script.html', 1, 'text/html')])
             ->assertUnprocessable()->assertJsonValidationErrors('image');
-        $this->postJson($this->base.'/media-publications', $this->payload([
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload([
             'upload_ids' => [(string) Str::uuid()], 'urls' => ['https://example.com/a.png'],
         ]))->assertUnprocessable();
-        $this->postJson($this->base.'/media-publications', $this->payload([
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload([
             'urls' => array_fill(0, 21, 'https://example.com/a.png'),
         ]))->assertUnprocessable()->assertJsonValidationErrors('urls');
         $this->assertDatabaseCount('nick_publications', 0);
@@ -340,7 +354,7 @@ class NickPublicationTest extends TestCase
 
     public function test_remote_images_are_rejected_before_creating_a_publication_or_legacy_nick(): void
     {
-        $this->postJson($this->base.'/media-publications', $this->payload([
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload([
             'urls' => ['https://images.example.com/track-origin.png'],
         ]))->assertUnprocessable()->assertJsonValidationErrors('urls');
 
@@ -378,10 +392,10 @@ class NickPublicationTest extends TestCase
         $upload = $this->upload();
         $publication = $this->service->submit($this->seller, $this->payload(['upload_ids' => [$upload]]));
         $path = NickMediaFile::find($upload)->path;
-        $this->deleteJson($this->base.'/media-uploads/'.$upload)->assertStatus(409);
-        $this->deleteJson($this->base.'/media-publications/'.$publication->uuid)->assertOk();
+        $this->deleteJson('/testing/legacy-media/media-uploads/'.$upload)->assertStatus(409);
+        $this->deleteJson('/testing/legacy-media/media-publications/'.$publication->uuid)->assertOk();
         Storage::disk('nick-staging')->assertMissing($path);
-        $this->postJson($this->base.'/media-publications', $this->payload(['upload_ids' => [$this->upload()]]))
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload(['upload_ids' => [$this->upload()]]))
             ->assertStatus(202);
         $this->assertDatabaseCount('nicks', 0);
     }
@@ -471,7 +485,7 @@ class NickPublicationTest extends TestCase
     {
         $file = NickMediaFile::create(['id' => (string) Str::uuid(), 'user_id' => $this->seller->id,
             'name' => 'unfinished.png', 'status' => 'uploading']);
-        $this->postJson($this->base.'/media-publications', $this->payload(['upload_ids' => [$file->id]]))
+        $this->postJson('/testing/legacy-media/media-publications', $this->payload(['upload_ids' => [$file->id]]))
             ->assertUnprocessable()->assertJsonValidationErrors('upload_ids');
         $this->assertDatabaseCount('nick_publications', 0);
     }
@@ -544,7 +558,7 @@ class NickPublicationTest extends TestCase
         NickMediaFile::retrieved(function ($file) use (&$retrieved) {
             $retrieved[] = $file->id;
         });
-        $this->getJson($this->base.'/media-publications')->assertOk()
+        $this->getJson('/testing/legacy-media/media-publications')->assertOk()
             ->assertJsonPath('publications.data.0.total', 4)
             ->assertJsonPath('publications.data.0.ready', 1)
             ->assertJsonPath('publications.data.0.processing', 1)

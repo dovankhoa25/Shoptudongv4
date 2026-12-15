@@ -115,7 +115,7 @@ class NroAdminToolsTest extends TestCase
         $this->getJson('/admin/nro-shop/accounts/'.$a->id)->assertNotFound();
         DB::transaction(fn()=>app(NroAccountRegistration::class)->available($a->account_name,37));
     }
-    public function test_deleting_a_nick_withdraws_unsold_listing_but_keeps_sold_history(): void
+    public function test_warehouse_cannot_delete_legacy_nick_or_sale_history(): void
     {
         $game=\App\Models\GameType::create(['name'=>'NRO']);
         $category=\App\Models\Category::create(['name'=>'Nick','slug'=>'nick-test','game_type_id'=>$game->id,'template'=>'default','status'=>'active']);
@@ -124,9 +124,9 @@ class NroAdminToolsTest extends TestCase
             $nick=new \App\Models\Nick;
             $nick->forceFill(['user_id'=>$this->admin->id,'category_id'=>$category->id,'game_account_id'=>$a->id,'account_name'=>$a->account_name,
                 'account_password'=>'test-only','price'=>100,'description'=>'Test','status'=>$status,'listing_type'=>'normal'])->save();
-            $this->deleteJson('/admin/nro-shop/accounts/'.$a->id)->assertOk();
-            $this->assertDatabaseHas('nicks',['id'=>$nick->id,'game_account_id'=>$a->id,'status'=>$status==='not_sold'?'deleted':'sold']);
-            $this->assertSoftDeleted('nro_accounts',['id'=>$a->id]);
+            $this->deleteJson('/admin/nro-shop/accounts/'.$a->id)->assertNotFound();
+            $this->assertDatabaseHas('nicks',['id'=>$nick->id,'game_account_id'=>$a->id,'status'=>$status]);
+            $this->assertNotSoftDeleted('nro_accounts',['id'=>$a->id]);
         }
     }
     public function test_stale_active_receiving_session_blocks_deletion_even_for_terminal_order(): void
@@ -172,7 +172,7 @@ class NroAdminToolsTest extends TestCase
         $this->actingAs($actor,'web')->deleteJson('/admin/nro-shop/accounts/'.$a->id)->assertForbidden();
         $actor->assignRole('ctv'); $actor->givePermissionTo('nro-accounts.manage');
         $this->deleteJson('/admin/nro-shop/accounts/'.$a->id)->assertNotFound();
-        $own=$this->account($actor,'nick');
+        $own=$this->account($actor);
         $this->deleteJson('/admin/nro-shop/accounts/'.$own->id)->assertOk();
     }
     public function test_seller_picker_is_paginated_and_does_not_return_credentials_or_policy_details(): void

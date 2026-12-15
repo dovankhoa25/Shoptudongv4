@@ -81,7 +81,8 @@ class NroShopService
             if (!$account || $account->status !== 'active' || $account->usage_type !== 'warehouse') $reasons[] = 'Acc không phải kho đang hoạt động';
             elseif (!$account->server_id || !$account->server_game_id) $reasons[] = 'Kho chưa cấu hình đủ server';
             elseif (!$snapshot) $reasons[] = 'Kho chưa lấy dữ liệu lần đầu';
-            elseif (!($snapshot->completeness_json['bag'] ?? false) || !($snapshot->completeness_json['chest'] ?? false)) $reasons[] = 'Chưa xác nhận đủ hành trang và rương; tool sẽ lấy lại';
+            elseif ($account->snapshot_failures >= 3) $reasons[] = 'Đã dừng sau 3 lần lấy dữ liệu lỗi. Kiểm tra acc rồi lấy lại tồn kho.';
+            elseif (!($snapshot->completeness_json['bag'] ?? false) || !($snapshot->completeness_json['chest'] ?? false) || !($snapshot->completeness_json['equipped'] ?? false)) $reasons[] = 'Chưa xác nhận đủ hành trang, rương và trang bị. Tool sẽ lấy lại.';
             elseif ($snapshot->captured_at->gt(now()->addMinutes(5))) $reasons[] = 'Thời gian snapshot không hợp lệ';
             else $reasons[] = 'Đang chờ tool cập nhật tồn kho sau thay đổi';
         }

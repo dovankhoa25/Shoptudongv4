@@ -14,7 +14,7 @@ class NroAccountRemoval
         DB::transaction(function () use ($id, $actor) {
             // Nick purchases lock the listing first, then the game account.
             $nicks=Nick::withoutUserOwnedScope()->where('game_account_id',$id)->orderBy('id')->lockForUpdate()->get();
-            $account=NroAccount::whereKey($id)->whereNotNull('usage_type')->lockForUpdate()->firstOrFail();
+            $account=NroAccount::whereKey($id)->where('usage_type', 'warehouse')->lockForUpdate()->firstOrFail();
             abort_unless($actor->canViewAllAdminData() || $account->user_id===$actor->id,404);
             NroShopService::require(!DB::table('item_orders')->where('account_id',$id)->whereNotIn('status',NroOrderFlow::TERMINAL)->exists(),
                 'Acc còn đơn chưa giao xong. Hoàn tất đơn trước khi xóa khỏi kho.');

@@ -288,8 +288,9 @@ class NroShopWorkflowTest extends TestCase
     {
         [$seller, $old, $category, , $snapshot] = $this->nickAttributesFixture();
         $old->update(['server' => 'login37']);
-        $oldNickId = $this->actingAs($seller)->postJson('/admin/nro-shop/accounts/'.$old->id.'/nick', ['categoryId' => $category->id, 'price' => 200])->assertOk()->json('id');
-        $request = ['username' => ' '.$old->account_name.' ', 'password' => 'new-owner-password', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 300];
+        $this->actingAs($seller);
+        $oldNickId = $this->legacyNick($old, $category)->id;
+        $request = ['username' => ' '.$old->account_name.' ', 'password' => 'new-owner-password', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'warehouse'];
         $this->postJson('/admin/nro-shop/accounts', $request)->assertUnprocessable();
         Nick::withoutUserOwnedScope()->findOrFail($oldNickId)->update(['status' => 'sold']);
         $old->update(['status' => 'sold', 'game_password' => null]);
@@ -304,12 +305,10 @@ class NroShopWorkflowTest extends TestCase
         $this->assertEquals('sold', $old->fresh()->status);
         $this->assertNull($old->fresh()->game_password);
         $this->assertDatabaseMissing('nro_inventory_items', ['account_id' => $newId]);
-        $this->postJson('/admin/nro-shop/accounts/'.$old->id.'/scan')->assertUnprocessable();
+        $this->postJson('/admin/nro-shop/accounts/'.$old->id.'/scan')->assertNotFound();
         $this->finishAutoSnapshot();
-        $newNickId = Nick::withoutUserOwnedScope()->where('game_account_id', $newId)->firstOrFail()->id;
-        $this->assertNotEquals($oldNickId, $newNickId);
-        $this->assertDatabaseHas('nicks', ['id' => $newNickId, 'status' => 'not_sold', 'game_account_id' => $newId]);
-        $this->actingAs($this->seller())->postJson('/admin/nro-shop/accounts', $request)->assertForbidden();
+        $this->assertDatabaseMissing('nicks', ['game_account_id' => $newId]);
+        $this->actingAs($this->seller())->postJson('/admin/nro-shop/accounts', $request)->assertUnprocessable();
     }
 
     public function test_registration_blocks_unsold_inactive_and_trashed_accounts_and_duplicate_server_changes(): void
@@ -765,15 +764,22 @@ class NroShopWorkflowTest extends TestCase
         $this->assertDatabaseHas('nro_delivery_sessions', ['id' => $job['receiving']['id'], 'trade_in_flight' => true]);
         $this->assertEquals(1, DB::table('nro_inventory_items')->where('account_id', $a->id)->sum('reserved'));
     }
-    public function test_nick_snapshot_can_be_published_without_images_and_preserves_old_nicks(): void
+    private function legacyNick(NroAccount $a, Category $category): Nick
+    {
+        return Nick::forceCreate(['user_id'=>$a->user_id, 'category_id'=>$category->id, 'game_account_id'=>$a->id,
+            'snapshot_id'=>$a->latest_snapshot_id, 'account_name'=>$a->account_name, 'account_password'=>'test-only',
+            'price'=>200, 'description'=>'Legacy', 'status'=>'not_sold', 'listing_type'=>'normal']);
+    }
+
+    public function test_legacy_snapshot_stays_readable_without_allowing_new_warehouse_nicks(): void
     {
         $seller = $this->seller(); $seller->assignRole('admin'); $a = $this->warehouse($seller); $a->update(['usage_type' => 'nick']);
         $game = GameType::create(['name' => 'NRO']);
         $category = Category::create(['name' => 'Nick NRO', 'slug' => 'nick-nro', 'game_type_id' => $game->id, 'template' => 'default', 'status' => 'active']);
-        $id = $this->actingAs($seller)->postJson('/admin/nro-shop/accounts/'.$a->id.'/nick', ['categoryId' => $category->id, 'price' => 200])->assertOk()->json('id');
+        $id = $this->legacyNick($a, $category)->id;
         $this->getJson('/api/nick/'.$id)->assertOk()->assertJsonPath('data.nro_snapshot.data.character.name', 'botgame')->assertDontSee('secret-pass')->assertDontSee('game_password');
         $this->getJson('/api/categories/nick-nro/nicks')->assertOk()->assertJsonPath('data.0.nro_summary.serverIndex', 0)->assertJsonMissingPath('data.0.nro_snapshot');
-        $this->actingAs($seller)->postJson('/admin/nro-shop/accounts/'.$a->id.'/nick', ['categoryId' => $category->id, 'price' => 200])->assertUnprocessable();
+        $this->actingAs($seller)->postJson('/admin/nro-shop/accounts/'.$a->id.'/nick', ['categoryId'=>$category->id])->assertNotFound();
     }
     private function nickAttributesFixture(): array
     {
@@ -799,8 +805,8 @@ class NroShopWorkflowTest extends TestCase
     public function test_snapshot_attributes_are_reviewable_and_use_existing_public_filters(): void
     {
         [$seller, $a, $category, $fields, $snapshot] = $this->nickAttributesFixture();
-        $base = '/admin/nro-shop/accounts/'.$a->id;
-        $preview = $this->actingAs($seller)->getJson($base.'/nick-attributes?categoryId='.$category->id)->assertOk()->json();
+        $attributes = app(\App\Services\NroNickAttributeService::class);
+        $preview = $attributes->preview($a, $category);
         $this->assertEquals($snapshot->id, $preview['snapshotId']);
         $byName = collect($preview['fields'])->keyBy('name');
         $this->assertEquals($fields['Hành Tinh']['options'][0], $byName['Hành Tinh']['selectedId']);
@@ -809,35 +815,30 @@ class NroShopWorkflowTest extends TestCase
         $this->assertEquals($fields['Đăng kí']['options'][0], $byName['Đăng kí']['selectedId']);
         $selections = collect($preview['fields'])->mapWithKeys(fn ($f) => [$f['id'] => $f['selectedId']])->all();
         $selections[$fields['Đăng kí']['id']] = $fields['Đăng kí']['options'][1];
-        $payload = ['categoryId' => $category->id, 'snapshotId' => $snapshot->id, 'price' => 200, 'attributeSelections' => $selections];
-        $id = $this->postJson($base.'/nick', $payload)->assertOk()->json('id');
+        $nick = $this->legacyNick($a, $category); $id = $nick->id;
+        $attributes->sync($nick, $preview, $selections);
         $this->assertDatabaseHas('nick_attributes', ['nick_id' => $id, 'attribute_id' => $fields['Sever']['id'], 'attribute_option_id' => $fields['Sever']['options'][1]]);
         $cache = json_decode($this->getJson('/api/nick/'.$id)->assertOk()->json('data.attribute_cache_json'), true);
         $this->assertEquals(['Hành Tinh' => 'Trái Đất', 'Sever' => '12sao', 'Cải Trang' => 'CT Goku SSJ', 'Đăng kí' => 'Gmail'], $cache);
         $filter = '/api/categories/nick-nro/nicks?attr_'.$fields['Cải Trang']['id'].'=';
         $this->getJson($filter.$fields['Cải Trang']['options'][1])->assertOk()->assertJsonPath('data.0.id', $id);
         $this->getJson($filter.$fields['Cải Trang']['options'][0])->assertOk()->assertJsonCount(0, 'data');
-        $this->postJson($base.'/nick', ['categoryId' => $category->id, 'nickId' => $id, 'price' => 250])->assertOk();
-        $this->assertDatabaseHas('nick_attributes', ['nick_id' => $id, 'attribute_id' => $fields['Đăng kí']['id'], 'attribute_option_id' => $fields['Đăng kí']['options'][1]]);
-        $this->postJson($base.'/nick', [...$payload, 'nickId' => $id, 'attributeSelections' => []])->assertOk();
+        $this->assertEquals($fields['Đăng kí']['options'][1], collect($attributes->preview($a, $category, $nick->fresh())['fields'])->firstWhere('name', 'Đăng kí')['selectedId']);
+        $attributes->sync($nick, $preview, []);
         $this->assertDatabaseCount('nick_attributes', 0);
-        $this->getJson('/api/nick/'.$id)->assertOk()->assertJsonPath('data.attribute_cache_json', '{}');
     }
 
-    public function test_snapshot_attributes_reject_foreign_options_stale_previews_and_other_ctvs(): void
+    public function test_warehouse_cannot_open_old_nick_routes_or_change_legacy_accounts(): void
     {
-        [$seller, $a, $category, $fields, $snapshot] = $this->nickAttributesFixture();
-        $base = '/admin/nro-shop/accounts/'.$a->id;
-        $body = ['categoryId' => $category->id, 'price' => 200];
-        $this->actingAs($this->seller())->getJson($base.'/nick-attributes?categoryId='.$category->id)->assertNotFound();
-        $this->actingAs($seller)->postJson($base.'/nick', [...$body, 'snapshotId' => $snapshot->id + 100])->assertUnprocessable();
-        $this->postJson($base.'/nick', [...$body, 'attributeSelections' => [$fields['Hành Tinh']['id'] => $fields['Đăng kí']['options'][0]]])->assertUnprocessable();
-        $this->postJson($base.'/nick', [...$body, 'attributeSelections' => [99999 => $fields['Hành Tinh']['options'][0]]])->assertUnprocessable();
-        \App\Models\AttributeOption::find($fields['Hành Tinh']['options'][0])->update(['status' => 0]);
-        $this->postJson($base.'/nick', [...$body, 'attributeSelections' => [$fields['Hành Tinh']['id'] => $fields['Hành Tinh']['options'][0]]])->assertUnprocessable();
-        $this->assertDatabaseCount('nicks', 0); $this->assertDatabaseCount('nick_attributes', 0);
-        $seller->categories()->detach($category->id);
-        $this->getJson($base.'/nick-attributes?categoryId='.$category->id)->assertForbidden();
+        [$seller, $a, $category] = $this->nickAttributesFixture();
+        $url = '/admin/nro-shop/accounts/'.$a->id;
+        $this->actingAs($seller)->getJson($url)->assertNotFound();
+        $this->postJson($url.'/nick', ['categoryId'=>$category->id])->assertNotFound();
+        $this->getJson($url.'/nick-attributes')->assertNotFound();
+        $this->getJson('/admin/nro-shop/nick-attribute-fields')->assertNotFound();
+        $this->patchJson($url, [])->assertStatus(405);
+        $this->patchJson($url.'/password', ['password'=>'changed'])->assertNotFound();
+        $this->assertDatabaseCount('nicks', 0);
     }
 
     public function test_multiple_costumes_need_selection_and_merged_servers_use_display_mapping(): void
@@ -847,40 +848,20 @@ class NroShopWorkflowTest extends TestCase
         $data['chest'][] = ['type' => 5, 'name' => 'Goku', 'quantity' => 1];
         $snapshot->update(['data_json' => $data]);
         DB::table('servers')->where('id', 10)->update(['name' => '10 sao', 'name_view' => 'Vũ Trụ Gộp (8910)']);
-        $preview = $this->actingAs($seller)->getJson('/admin/nro-shop/accounts/'.$a->id.'/nick-attributes?categoryId='.$category->id)->assertOk()->json('fields');
+        \App\Models\AttributeOption::create(['attribute_id'=>$fields['Sever']['id'], 'option_value'=>'10 sao', 'status'=>1]);
+        $preview = app(\App\Services\NroNickAttributeService::class)->preview($a, $category)['fields'];
         $byName = collect($preview)->keyBy('name');
         $this->assertNull($byName['Cải Trang']['selectedId']);
         $this->assertEquals($fields['Cải Trang']['options'], $byName['Cải Trang']['suggestedIds']);
         $this->assertEquals($fields['Sever']['options'][2], $byName['Sever']['selectedId']);
     }
 
-    public function test_admin_account_rows_show_linked_nick_and_edit_data_without_credentials(): void
+    public function test_admin_account_list_only_shows_warehouses_and_excludes_legacy_registration_details(): void
     {
-        [$seller, $a, $category] = $this->nickAttributesFixture();
-        config(['nro-shop.frontend_url' => 'https://shop.example.test/']);
-        $base = '/admin/nro-shop/accounts/'.$a->id;
-        $id = $this->actingAs($seller)->postJson($base.'/nick', ['categoryId' => $category->id, 'price' => 123456, 'description' => 'Mô tả đang đăng'])->assertOk()->json('id');
-        $other = $this->warehouse($this->seller());
-        $this->actingAs($seller)->get('/admin/nro-shop')->assertOk()->assertInertia(fn ($page) => $page
-            ->has('accounts', 1)->where('accounts.0.id', $a->id)
-            ->where('accounts.0.nick.id', $id)->where('accounts.0.nick.status', 'not_sold')
-            ->where('accounts.0.nick.categoryName', $category->name)->where('accounts.0.nick.price', '123456')
-            ->where('shopUrl', 'https://shop.example.test')->where('capabilities.editNick', true)
-            ->missing('accounts.0.game_password')->missing('accounts.0.nick.account_password'));
-        $this->getJson($base)->assertOk()->assertJsonPath('nick.id', $id)->assertJsonPath('nick.categoryId', $category->id)
-            ->assertJsonPath('nick.price', '123456')->assertJsonPath('nick.description', 'Mô tả đang đăng')
-            ->assertDontSee('secret-pass')->assertJsonMissingPath('nick.account_password');
-        $seller->givePermissionTo('nicks.create'); $seller->revokePermissionTo('nicks.manage');
-        $this->get('/admin/nro-shop')->assertOk()->assertInertia(fn ($page) => $page->where('capabilities.publishNick', true)->where('capabilities.editNick', false));
-        $this->postJson($base.'/nick', ['categoryId' => $category->id, 'nickId' => $id, 'price' => 1])->assertForbidden();
-        $seller->givePermissionTo(['nicks.manage', 'nro-settings.manage']);
-        Nick::withoutUserOwnedScope()->findOrFail($id)->update(['status' => 'sold']); $a->update(['status' => 'sold']);
-        $this->get('/admin/nro-shop')->assertOk()->assertInertia(fn ($page) => $page->where('accounts.0.nick.status', 'sold')->where('accounts.0.status', 'sold'));
-        $this->postJson($base.'/scan')->assertUnprocessable();
-        $this->postJson($base.'/nick', ['categoryId' => $category->id, 'nickId' => $id, 'price' => 1])->assertUnprocessable();
-        $this->patchJson($base.'/password', ['password' => 'new-pass'])->assertUnprocessable();
-        $this->patchJson($base.'/settings', ['server_id' => 10, 'server_game_id' => 37, 'delivery_map' => 24, 'delivery_zone' => 0, 'wait_minutes' => 10])->assertUnprocessable();
-        $this->assertDatabaseCount('nro_worker_jobs', 0);
+        [$seller, $a] = $this->nickAttributesFixture();
+        $this->actingAs($seller)->get('/admin/nro-shop')->assertOk()->assertInertia(fn ($p) => $p
+            ->has('accounts', 0)->where('accountStats.total', 0)->missing('categories')->missing('capabilities.publishNick'));
+        $this->assertDatabaseHas('nro_accounts', ['id'=>$a->id,'usage_type'=>'nick']);
     }
 
     public function test_warehouse_listing_counts_and_paginated_details_are_owner_scoped(): void
@@ -1056,42 +1037,15 @@ class NroShopWorkflowTest extends TestCase
         return $job;
     }
 
-    public function test_create_nick_queues_snapshot_then_publishes_in_category_with_attributes_and_no_duplicate(): void
+    public function test_shop_rejects_nick_creation_even_with_nick_permission(): void
     {
-        [$seller, , $category, $fields] = $this->nickAttributesFixture();
-        $body = ['username' => 'auto-account', 'password' => 'private-password', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 12345, 'description' => 'Mô tả nick', 'attributeSelections' => [$fields['Đăng kí']['id'] => $fields['Đăng kí']['options'][1]]];
-        $id = $this->actingAs($seller)->postJson('/admin/nro-shop/accounts', $body)->assertOk()->json('id');
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'waiting_snapshot', 'auto_publish' => true]);
-        $this->assertDatabaseHas('nro_worker_jobs', ['account_id' => $id, 'type' => 'snapshot', 'status' => 'queued']);
-        $this->assertDatabaseCount('nicks', 0);
-        $this->postJson('/admin/nro-shop/accounts/'.$id.'/scan')->assertUnprocessable();
-        $job = $this->finishAutoSnapshot();
-        $nick = Nick::withoutUserOwnedScope()->where('game_account_id', $id)->firstOrFail();
-        $this->assertEquals($seller->id, $nick->user_id); $this->assertEquals($category->id, $nick->category_id); $this->assertEquals(12345, $nick->price);
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'published']);
-        $this->assertDatabaseHas('nick_attributes', ['nick_id' => $nick->id, 'attribute_id' => $fields['Hành Tinh']['id'], 'attribute_option_id' => $fields['Hành Tinh']['options'][0]]);
-        $this->assertDatabaseHas('nick_attributes', ['nick_id' => $nick->id, 'attribute_id' => $fields['Đăng kí']['id'], 'attribute_option_id' => $fields['Đăng kí']['options'][1]]);
-        $this->getJson('/api/nick/'.$nick->id)->assertOk()->assertDontSee('private-password')->assertJsonPath('data.nro_snapshot.data.character.name', 'botgame');
-        $this->postJson('/app/nro-worker/jobs/'.$job['id'].'/complete', ['leaseToken' => $job['leaseToken'], 'outcome' => 'success', 'payload' => $this->payload()])->assertOk();
-        $this->assertDatabaseCount('nicks', 1);
-        $this->postJson('/admin/nro-shop/accounts/'.$id.'/scan')->assertOk();
-        $this->finishAutoSnapshot();
-        $this->assertDatabaseCount('nicks', 1);
-        $this->assertEquals(NroAccount::find($id)->latest_snapshot_id, $nick->fresh()->snapshot_id);
-    }
-
-    public function test_auto_publish_checks_permissions_category_and_foreign_attributes_before_registration(): void
-    {
-        [$seller, , $category, $fields] = $this->nickAttributesFixture();
-        $body = ['username' => 'auto-denied', 'password' => 'private-password', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 200];
-        $this->actingAs($seller)->postJson('/admin/nro-shop/accounts', [...$body, 'price' => 0])->assertUnprocessable();
-        $this->postJson('/admin/nro-shop/accounts', [...$body, 'attributeSelections' => [$fields['Hành Tinh']['id'] => $fields['Đăng kí']['options'][0]]])->assertUnprocessable();
-        $seller->revokePermissionTo('nicks.manage');
-        $this->postJson('/admin/nro-shop/accounts', $body)->assertForbidden();
-        $seller->givePermissionTo('nicks.manage'); $seller->categories()->detach();
-        $this->postJson('/admin/nro-shop/accounts', $body)->assertForbidden();
-        $this->getJson('/admin/nro-shop/nick-attribute-fields?categoryId='.$category->id)->assertForbidden();
-        $this->assertDatabaseMissing('nro_accounts', ['account_name' => 'auto-denied']);
+        [$seller, $a, $category] = $this->nickAttributesFixture();
+        $this->actingAs($seller)->postJson('/admin/nro-shop/accounts', [
+            'username'=>'new-nick','password'=>'test-only','serverId'=>10,'serverGameId'=>37,
+            'usageType'=>'nick','categoryId'=>$category->id,'price'=>200,
+        ])->assertUnprocessable()->assertJsonValidationErrors('usageType');
+        $this->assertDatabaseCount('nro_worker_jobs', 0);
+        $this->assertDatabaseMissing('nro_accounts', ['account_name'=>'new-nick']);
     }
 
     public function test_warehouse_ignores_nick_fields_and_does_not_queue_auto_publication(): void
@@ -1102,73 +1056,32 @@ class NroShopWorkflowTest extends TestCase
         $this->assertDatabaseHas('nro_worker_jobs', ['account_id' => $id, 'type' => 'snapshot', 'status' => 'queued']);
     }
 
-    public function test_partial_snapshot_and_failed_scan_do_not_publish_and_rescan_recovers(): void
+    public function test_legacy_nick_jobs_never_return_credentials_or_publish_to_the_shop(): void
     {
-        [$seller, , $category] = $this->nickAttributesFixture();
-        $id = $this->actingAs($seller)->postJson('/admin/nro-shop/accounts', ['username' => 'auto-partial', 'password' => 'pw', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 200])->assertOk()->json('id');
-        $this->finishAutoSnapshot(null, 'failed');
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'scan_failed']);
-        $this->postJson('/admin/nro-shop/accounts/'.$id.'/scan')->assertOk();
-        $this->finishAutoSnapshot($this->payload(1, false));
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'needs_attention']);
-        $this->assertNotNull(NroAccount::find($id)->latest_snapshot_id); $this->assertDatabaseCount('nicks', 0);
-        $this->postJson('/admin/nro-shop/accounts/'.$id.'/scan')->assertOk();
-        $this->finishAutoSnapshot();
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'published']);
+        [$seller, $a] = $this->nickAttributesFixture();
+        $a->update(['auto_publish'=>true]);
+        DB::table('nro_worker_jobs')->insert(['account_id'=>$a->id, 'type'=>'snapshot','status'=>'queued','created_at'=>now(),'updated_at'=>now()]);
+        $this->withToken($this->token)->postJson('/app/nro-worker/claim', ['protocolVersion'=>3,'types'=>['snapshot']])
+            ->assertOk()->assertJsonPath('data', null)->assertDontSee('secret-pass');
+        $this->assertDatabaseHas('nro_worker_jobs',['account_id'=>$a->id, 'status'=>'failed']);
+        $this->assertDatabaseCount('nicks',0);
     }
 
-    public function test_auto_publish_rechecks_category_access_when_worker_completes(): void
+    public function test_delivery_claim_does_not_starve_recovery_of_unconfirmed_inventory(): void
     {
-        [$seller, , $category] = $this->nickAttributesFixture();
-        $id = $this->actingAs($seller)->postJson('/admin/nro-shop/accounts', ['username' => 'auto-revoked', 'password' => 'pw', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 200])->assertOk()->json('id');
-        $seller->categories()->detach();
-        $this->finishAutoSnapshot();
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'needs_attention']);
-        $this->assertDatabaseCount('nicks', 0);
-    }
-
-    public function test_auto_publish_copies_optional_uploaded_images_to_standard_nick_gallery(): void
-    {
-        \Illuminate\Support\Facades\Storage::fake('public');
-        [$seller, , $category] = $this->nickAttributesFixture();
-        $id = $this->actingAs($seller)->post('/admin/nro-shop/accounts', ['username' => 'auto-image', 'password' => 'pw', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 200, 'images' => [\Illuminate\Http\UploadedFile::fake()->image('nick.png')]], ['Accept' => 'application/json'])->assertOk()->json('id');
-        $this->finishAutoSnapshot();
-        $nick = Nick::withoutUserOwnedScope()->where('game_account_id', $id)->firstOrFail();
-        $this->assertNotEmpty($nick->image); $this->assertCount(1, $nick->getMedia('images'));
-        app(\App\Services\NroAutoPublishService::class)->publish($id);
-        $this->assertCount(1, $nick->fresh()->getMedia('images'));
-    }
-
-    public function test_auto_publish_stops_if_owner_loses_permission_or_is_locked_or_account_is_sold(): void
-    {
-        [$seller, , $category] = $this->nickAttributesFixture();
-        foreach (['permission', 'locked', 'sold', 'category'] as $case) {
-            $id = $this->actingAs($seller)->postJson('/admin/nro-shop/accounts', ['username' => 'auto-stop-'.$case, 'password' => 'pw', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 200])->assertOk()->json('id');
-            $job = $this->withToken($this->token)->postJson('/app/nro-worker/claim', ['protocolVersion' => 3, 'types' => ['snapshot']])->assertOk()->json('data');
-            if ($case === 'permission') $seller->revokePermissionTo('nicks.manage');
-            if ($case === 'locked') $seller->update(['status' => 'locked', 'locked_until' => null]);
-            if ($case === 'sold') NroAccount::find($id)->update(['status' => 'sold']);
-            if ($case === 'category') $category->update(['status' => 'inactive']);
-            $payload = $this->payload(); $payload['completeness']['equipped'] = true;
-            $this->postJson('/app/nro-worker/jobs/'.$job['id'].'/complete', ['leaseToken' => $job['leaseToken'], 'outcome' => 'success', 'payload' => $payload])->assertOk();
-            $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'needs_attention']);
-            $this->assertDatabaseCount('nicks', 0);
-            $seller->givePermissionTo('nicks.manage'); $seller->update(['status' => 'active']); $category->update(['status' => 'active']);
-        }
-    }
-
-    public function test_auto_publish_keeps_snapshot_when_selected_option_was_disabled_and_can_be_published_manually(): void
-    {
-        [$seller, , $category, $fields] = $this->nickAttributesFixture();
-        $id = $this->actingAs($seller)->postJson('/admin/nro-shop/accounts', ['username' => 'auto-invalid-option', 'password' => 'pw', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 200, 'attributeSelections' => [$fields['Đăng kí']['id'] => $fields['Đăng kí']['options'][1]]])->assertOk()->json('id');
-        DB::table('attribute_options')->where('id', $fields['Đăng kí']['options'][1])->update(['status' => 0]);
-        $this->finishAutoSnapshot();
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'needs_attention']); $this->assertDatabaseCount('nicks', 0);
-        $this->getJson('/admin/nro-shop/accounts/'.$id)->assertOk()->assertJsonPath('publishConfig.price', 200);
-        $nick = $this->postJson('/admin/nro-shop/accounts/'.$id.'/nick', ['categoryId' => $category->id, 'price' => 300, 'attributeSelections' => [$fields['Đăng kí']['id'] => $fields['Đăng kí']['options'][0]]])->assertOk()->json('id');
-        $this->assertDatabaseHas('nro_accounts', ['id' => $id, 'publish_status' => 'published', 'auto_publish' => false]);
-        app(\App\Services\NroAutoPublishService::class)->publish($id);
-        $this->assertDatabaseHas('nicks', ['id' => $nick, 'price' => 300]); $this->assertDatabaseCount('nicks', 1);
+        $seller = $this->seller(); $a = $this->warehouse($seller);
+        $id = $this->listing($seller, $a); $a->update(['last_synced_at'=>null]);
+        $this->withToken($this->token)->postJson('/app/nro-worker/claim', ['protocolVersion'=>3,'types'=>['delivery']])->assertOk();
+        // Like web_auto, keep deliveries enabled while refreshing the warehouse.
+        $job = $this->postJson('/app/nro-worker/claim', [
+            'protocolVersion'=>5, 'workerInstance'=>(string) Str::uuid(), 'types'=>['snapshot','delivery'],
+        ])->assertOk()->assertJsonPath('data.type','snapshot')->json('data');
+        $this->postJson('/app/nro-worker/jobs/'.$job['id'].'/complete', [
+            'leaseToken'=>$job['leaseToken'], 'outcome'=>'success', 'payload'=>$this->payload(),
+        ])->assertOk();
+        $this->assertDatabaseCount('nro_worker_jobs', 1);
+        $this->assertNotNull($a->fresh()->last_synced_at);
+        $this->assertEquals(1, app(NroShopService::class)->listing(DB::table('item_listings')->find($id))['available']);
     }
 
     public function test_complete_stock_does_not_trigger_periodic_scan_but_invalid_stock_is_refreshed_automatically(): void
@@ -1191,22 +1104,18 @@ class NroShopWorkflowTest extends TestCase
     public function test_bulk_preview_import_resolves_ids_and_names_hides_passwords_and_reports_each_line(): void
     {
         [$seller, , $category, $fields] = $this->nickAttributesFixture();
-        $text = "\xEF\xBB\xBFbatch-nick|SECRET_BATCH_PASSWORD|10|37|0|{$category->id}|150000|\"Mô tả | có dấu\"|https://images.example.com/nick.png\r\nbatch-kho|SECRET_WAREHOUSE_PASSWORD|Vũ Trụ 12|Login test|1\r\nbatch-nick|DIFFERENT_SECRET|10|37|0|{$category->id}|100\r\nbad|SECRET_BAD|10|37|5";
+        $text = "\xEF\xBB\xBFbatch-warehouse|SECRET_BATCH_PASSWORD|10|37\r\nbatch-kho|SECRET_WAREHOUSE_PASSWORD|Vũ Trụ 12|Login test|1||||\r\nbatch-nick|DIFFERENT_SECRET|10|37|0|{$category->id}|100\r\nbad|SECRET_BAD|10|37|5";
         $base = '/admin/nro-shop/accounts/import';
         $this->actingAs($seller)->postJson($base, ['text' => $text, 'mode' => 'preview'])->assertOk()->assertJsonPath('valid', 2)->assertJsonPath('invalid', 2)
-            ->assertJsonPath('rows.0.categoryName', $category->name)->assertJsonPath('rows.1.usageType', 'warehouse')->assertDontSee('SECRET_BATCH_PASSWORD')->assertDontSee('SECRET_WAREHOUSE_PASSWORD')->assertDontSee('SECRET_BAD');
+            ->assertJsonPath('rows.0.usageType','warehouse')->assertJsonPath('rows.1.usageType', 'warehouse')->assertDontSee('SECRET_BATCH_PASSWORD')->assertDontSee('SECRET_WAREHOUSE_PASSWORD')->assertDontSee('SECRET_BAD');
         $this->assertDatabaseMissing('nro_accounts', ['account_name' => 'batch-nick']); $this->assertDatabaseCount('nro_worker_jobs', 0);
         $result = $this->postJson($base, ['text' => $text, 'mode' => 'import'])->assertOk()->assertJsonPath('valid', 2)->assertJsonPath('invalid', 2)->assertDontSee('SECRET_BATCH_PASSWORD')->json();
         $account = NroAccount::find($result['rows'][0]['accountId']);
         $this->assertSame('SECRET_BATCH_PASSWORD', $account->game_password);
-        $this->assertSame('Mô tả | có dấu', $account->publish_config['description']);
-        $this->assertEquals($fields['Đăng kí']['options'][0], $account->publish_config['attributeSelections'][$fields['Đăng kí']['id']]);
+        $this->assertNull($account->publish_config);
         $this->assertDatabaseCount('nro_worker_jobs', 2);
         $this->finishAutoSnapshot();
-        $nick = Nick::withoutUserOwnedScope()->where('game_account_id', $account->id)->firstOrFail();
-        $this->assertSame('https://images.example.com/nick.png', $nick->image);
-        $this->getJson('/api/nick/'.$nick->id)->assertOk()->assertJsonPath('data.images.0.url', $nick->image)->assertDontSee('SECRET_BATCH_PASSWORD');
-        $this->assertDatabaseHas('nick_attributes', ['nick_id' => $nick->id, 'attribute_id' => $fields['Đăng kí']['id'], 'attribute_option_id' => $fields['Đăng kí']['options'][0]]);
+        $this->assertDatabaseCount('nicks',0);
         $this->postJson($base, ['text' => $text, 'mode' => 'import'])->assertOk()->assertJsonPath('valid', 0);
         $this->assertDatabaseCount('nro_worker_jobs', 2);
     }
@@ -1233,8 +1142,7 @@ class NroShopWorkflowTest extends TestCase
     public function test_registration_default_uses_category_option_id_and_skips_missing_or_disabled_ao(): void
     {
         [$seller, , $category, $fields] = $this->nickAttributesFixture();
-        $url = '/admin/nro-shop/nick-attribute-fields?categoryId='.$category->id;
-        $get = fn () => collect($this->actingAs($seller)->getJson($url)->assertOk()->json('fields'))->firstWhere('id', $fields['Đăng kí']['id']);
+        $get = fn () => collect(app(\App\Services\NroNickAttributeService::class)->previewData([], $category, 10)['fields'])->firstWhere('id', $fields['Đăng kí']['id']);
         $this->assertSame($fields['Đăng kí']['options'][0], $get()['selectedId']);
         DB::table('attribute_options')->where('id', $fields['Đăng kí']['options'][0])->update(['status' => 0]);
         $this->assertNull($get()['selectedId']);
@@ -1250,7 +1158,7 @@ class NroShopWorkflowTest extends TestCase
         $this->actingAs($seller)->get('/admin/nro-shop')->assertOk()->assertInertia(fn ($p) => $p->has('accounts', 30)->where('accountStats.total', 35)->where('accountPagination.total', 35));
         $this->get('/admin/nro-shop?page=2')->assertOk()->assertInertia(fn ($p) => $p->has('accounts', 5)->where('accountPagination.current', 2));
         $this->get('/admin/nro-shop?q=page-acc-34&usage=warehouse&server=10')->assertOk()->assertInertia(fn ($p) => $p->has('accounts', 1)->where('accounts.0.account_name', 'page-acc-34')->where('accountStats.total', 35));
-        $this->get('/admin/nro-shop?usage=nick')->assertOk()->assertInertia(fn ($p) => $p->has('accounts', 0)->where('accountPagination.total', 0));
+        $this->get('/admin/nro-shop?usage=nick')->assertOk()->assertInertia(fn ($p) => $p->has('accounts', 30)->where('accountPagination.total', 35));
     }
 
     public function test_reviewed_warehouses_do_not_starve_other_automatic_stock_refreshes(): void
@@ -1264,30 +1172,6 @@ class NroShopWorkflowTest extends TestCase
         $this->withToken($this->token)->postJson('/app/nro-worker/claim', ['protocolVersion' => 3, 'types' => ['snapshot']])->assertOk()->assertJsonPath('data.account.id', $target->id);
     }
 
-    public function test_edit_paused_nick_rescans_and_republishes_same_id_and_rejects_foreign_sold_and_busy_accounts(): void
-    {
-        [$seller, , $category] = $this->nickAttributesFixture();
-        $id = $this->actingAs($seller, 'web')->postJson('/admin/nro-shop/accounts', ['username' => 'edit-original', 'password' => 'secret', 'serverId' => 10, 'serverGameId' => 37, 'usageType' => 'nick', 'categoryId' => $category->id, 'price' => 500])->assertOk()->json('id');
-        $this->finishAutoSnapshot();
-        $nick = Nick::withoutUserOwnedScope()->where('game_account_id', $id)->firstOrFail();
-        $nick->update(['status' => 'deleted']);
-        DB::table('server_game_login')->insert(['id' => 38, 'name' => 'Other login', 'ip' => '127.0.0.1', 'port' => '14445']);
-        $body = ['username' => 'edit-corrected', 'serverId' => 10, 'serverGameId' => 38];
-        $this->actingAs($this->seller(), 'web')->patchJson('/admin/nro-shop/accounts/'.$id, $body)->assertNotFound();
-        $this->actingAs($seller, 'web')->patchJson('/admin/nro-shop/accounts/'.$id, $body)->assertOk();
-        $this->assertDatabaseHas('nicks', ['id' => $nick->id, 'status' => 'deleted', 'snapshot_id' => null]);
-        $this->assertNull(NroAccount::find($id)->latest_snapshot_id);
-        $this->assertSame('secret', NroAccount::find($id)->game_password);
-        $this->patchJson('/admin/nro-shop/accounts/'.$id, $body)->assertUnprocessable();
-        $this->finishAutoSnapshot();
-        $this->assertDatabaseHas('nicks', ['id' => $nick->id, 'status' => 'not_sold', 'account_name' => 'edit-corrected']);
-        $this->assertSame(1, Nick::withoutUserOwnedScope()->where('game_account_id', $id)->count());
-        $this->assertArrayNotHasKey('resumeNickId', NroAccount::find($id)->publish_config);
-        $nick->refresh()->update(['status' => 'sold']);
-        $this->actingAs($seller, 'web')->patchJson('/admin/nro-shop/accounts/'.$id, $body)->assertUnprocessable();
-    }
-
-    /** Count the queries one callable issues. */
     private function queriesFor(callable $fn): int
     {
         DB::flushQueryLog(); DB::enableQueryLog();
@@ -1569,7 +1453,7 @@ class NroShopWorkflowTest extends TestCase
         $this->actingAs($viewer)->patchJson($url, ['hidden' => true])->assertForbidden();
         $this->actingAs($owner)->patchJson($url, ['hidden' => 'invalid'])->assertUnprocessable();
         $a->update(['usage_type' => 'nick']);
-        $this->patchJson($url, ['hidden' => true])->assertUnprocessable();
+        $this->patchJson($url, ['hidden' => true])->assertNotFound();
         $this->assertFalse($a->fresh()->shop_hidden);
     }
 

@@ -1,4 +1,4 @@
-import { Alert, Modal, Form, Input, Select, Switch, InputNumber, Tabs } from "antd";
+import { Modal, Form, Input, Select, Switch, InputNumber, Tabs } from "antd";
 import { useForm } from "@inertiajs/react";
 import { ICategory } from "@/InterFaces/category";
 import { IGameType } from "@/InterFaces/gametype";
@@ -7,7 +7,6 @@ import { useState, useEffect } from "react";
 import { FolderOpen, Gamepad2, Image as ImageIcon, Upload as UploadIcon } from "lucide-react";
 import { CustomUpload } from "@/Components/Upload/CustomUpload";
 import axios from "axios";
-import { accountAutoBase, captureLabels, type AutoConfig } from '../Nicks/components/AutoAccountPublish';
 
 interface IProps {
     onClose: () => void;
@@ -18,8 +17,6 @@ export default function CategoryModal({ onClose, category }: IProps) {
     const [gameTypes, setGameTypes] = useState<IGameType[]>([]);
     const [loadingGameTypes, setLoadingGameTypes] = useState(false);
     const [imageType, setImageType] = useState<'url' | 'file'>('file');
-    const [autoConfig, setAutoConfig] = useState<AutoConfig | null>(null);
-    const [autoConfigError, setAutoConfigError] = useState(false);
 
     const { data, setData, post, processing, reset, transform } = useForm({
         game_type_id: category?.game_type_id || null,
@@ -30,25 +27,9 @@ export default function CategoryModal({ onClose, category }: IProps) {
         is_public: category?.is_public ?? true,
         status: category?.status || "active",
         sort_order: category?.sort_order || 0,
-        auto_capture_type: category?.auto_capture_type || null,
-        auto_server_game_id: category?.auto_server_game_id || null,
-        auto_server_id: category?.auto_server_id || null,
-        auto_server_index: category?.auto_server_index || 1,
     });
 
     const toast = useToast();
-
-    useEffect(() => {
-        const controller = new AbortController();
-        axios.get(`${accountAutoBase}/config`, { signal: controller.signal })
-            .then(response => {
-                const config = response.data.data;
-                if (!Array.isArray(config?.loginServers) || !Array.isArray(config?.servers)) throw new Error('Unexpected server config response');
-                setAutoConfig(config);
-            })
-            .catch(error => { if (!axios.isCancel(error)) setAutoConfigError(true); });
-        return () => controller.abort();
-    }, []);
 
     // Load game types when component mounts
     useEffect(() => {
@@ -81,10 +62,6 @@ export default function CategoryModal({ onClose, category }: IProps) {
             toast.error('Vui lòng chọn loại game!');
             return;
         }
-        if (data.auto_capture_type && (!data.auto_server_game_id || !data.auto_server_id)) {
-            toast.error('Chọn server đăng nhập và server hiển thị cho danh mục đăng tự động.');
-            return;
-        }
 
         // Prepare data for submission
         const submitData = new FormData();
@@ -94,10 +71,6 @@ export default function CategoryModal({ onClose, category }: IProps) {
         submitData.append('is_public', data.is_public ? '1' : '0');
         submitData.append('status', data.status);
         submitData.append('sort_order', data.sort_order.toString());
-        submitData.append('auto_capture_type', data.auto_capture_type || '');
-        submitData.append('auto_server_game_id', data.auto_server_game_id?.toString() || '');
-        submitData.append('auto_server_id', data.auto_server_id?.toString() || '');
-        submitData.append('auto_server_index', data.auto_server_index.toString());
 
         // Handle image based on type
         if (imageType === 'file' && data.image_file) {
@@ -304,34 +277,6 @@ export default function CategoryModal({ onClose, category }: IProps) {
                         </div>
                     </Form.Item>
                 </div>
-
-                {data.template === 'default' && <div className="rounded-xl border border-gray-200 p-4 dark:border-gray-700">
-                    <h3 className="mb-2 font-semibold">Đăng acc tự động bằng QLTK</h3>
-                    <p className="mb-4 text-sm text-gray-500">Mỗi danh mục dùng một kiểu chụp và server mặc định. Người đăng chỉ cần nhập tài khoản, mật khẩu, giá, mô tả và danh mục.</p>
-                    {autoConfigError && <Alert className="mb-4" type="warning" showIcon message="Chưa tải được cấu hình server. Đóng và mở lại để thử lại; các giá trị đã lưu vẫn được giữ." />}
-                    <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item label="Kiểu chụp tự động">
-                            <Select allowClear placeholder="Không dùng đăng tự động" value={data.auto_capture_type}
-                                onChange={value => setData('auto_capture_type', value || null)}
-                                options={Object.entries(captureLabels).map(([value, label]) => ({ value, label }))} />
-                        </Form.Item>
-                        <Form.Item label="Server đăng nhập game">
-                            <Select allowClear showSearch optionFilterProp="label" value={data.auto_server_game_id} disabled={!autoConfig}
-                                onChange={value => setData('auto_server_game_id', value || null)}
-                                placeholder="Lấy IP/port từ bảng server đăng nhập"
-                                options={autoConfig?.loginServers.map(server => ({ value: server.id, label: `${server.name} (${server.ip}:${server.port})` })) || []} />
-                        </Form.Item>
-                        <Form.Item label="Server hiển thị trên tin bán">
-                            <Select allowClear showSearch optionFilterProp="label" value={data.auto_server_id} disabled={!autoConfig}
-                                onChange={value => setData('auto_server_id', value || null)} placeholder="Chọn server"
-                                options={autoConfig?.servers.map(server => ({ value: server.id, label: server.name_view || server.name })) || []} />
-                        </Form.Item>
-                        <Form.Item label="Thứ tự server trong client 250" help="Ví dụ SV2 chọn 2; không dùng ID của bảng server làm thứ tự.">
-                            <InputNumber className="w-full" min={1} max={20} precision={0} value={data.auto_server_index}
-                                onChange={value => setData('auto_server_index', value || 1)} />
-                        </Form.Item>
-                    </div>
-                </div>}
 
                 {/* Image Section with Tabs */}
                 <Form.Item

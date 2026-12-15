@@ -2,15 +2,15 @@ import { useLiveView } from '@/Realtime/useLiveView';
 import { useEffect, useState } from 'react';
 import { router } from '@inertiajs/react';
 import axios from 'axios';
-import { Eye, Pencil, Plus, MoreVertical, EyeOff, Trash2 } from 'lucide-react';
+import { Eye, Plus, MoreVertical, EyeOff, Trash2 } from 'lucide-react';
 import { Button, Dropdown, Modal, Form, Input, Select, Space, Table, Tag, Tooltip, message } from 'antd';
 import type { NroSnapshot } from '@/Components/Nro/NroSnapshot';
-import { base, dateTime, isSold, NickSaleSummary } from '../shared';
+import { base, dateTime, isSold } from '../shared';
 import AccountDetailModal from '../Modals/AccountDetailModal';
 import PublishModal from '../Modals/PublishModal';
 import WarehouseListingsModal from '../Modals/WarehouseListingsModal';
-import { DeliverySettingsModal, EditAccountModal, PasswordModal } from '../Modals/AccountEditModals';
-import type { Account, AccountFilters, Capabilities, Category, Inventory, LoginServer, Server } from '../types';
+import { DeliverySettingsModal, PasswordModal } from '../Modals/AccountEditModals';
+import type { Account, AccountFilters, Capabilities, Inventory, LoginServer, Server } from '../types';
 
 const EMPTY_FILTERS: AccountFilters = {};
 
@@ -20,7 +20,6 @@ export default function AccountsTab({
     initialFilters,
     servers,
     loginServers,
-    categories,
     caps,
     salePolicy,
     shopUrl,
@@ -35,7 +34,6 @@ export default function AccountsTab({
     initialFilters: AccountFilters;
     servers: Server[];
     loginServers: LoginServer[];
-    categories: Category[];
     caps: Capabilities;
     salePolicy: { enabled: boolean; ids: number[] };
     shopUrl: string | null;
@@ -73,11 +71,9 @@ export default function AccountsTab({
     const [detailLoading, setDetailLoading] = useState(false);
 
     const [warehouse, setWarehouse] = useState<Account | null>(null);
-    const [editingAccount, setEditingAccount] = useState<Account | null>(null);
     const [editingPassword, setEditingPassword] = useState<Account | null>(null);
     const [settings, setSettings] = useState<Account | null>(null);
 
-    const [editAccountForm] = Form.useForm();
     const [settingsForm] = Form.useForm();
     const [publishForm] = Form.useForm();
 
@@ -85,24 +81,15 @@ export default function AccountsTab({
         !isSold(a) &&
         a.status === 'active' &&
         !!a.latest_snapshot_id &&
-        (a.usage_type === 'nick' ? (a.nick ? caps.editNick : caps.publishNick) : caps.manageListings);
+        caps.manageListings;
 
     const beginPublish = (a: Account) => {
         publishForm.resetFields();
-        if (!a.nick && a.publishConfig) publishForm.setFieldsValue(a.publishConfig);
-        if (a.nick) {
-            publishForm.setFieldsValue({
-                nickId: a.nick.id,
-                categoryId: a.nick.categoryId,
-                price: Number(a.nick.price),
-                description: a.nick.description,
-            });
-        }
         setDetailOpen(false);
         setPublishOpen(true);
     };
 
-    const inspect = async (a: Account, intent: 'view' | 'publish' = 'view') => {
+    const inspect = async (a: Account) => {
         setDetailLoading(true);
         setAccount(null);
         setSnapshot(null);
@@ -113,17 +100,14 @@ export default function AccountsTab({
             const fresh = {
                 ...a,
                 status: data.status,
-                nick: data.nick,
                 latest_snapshot_id: data.latestSnapshotId,
-                publishConfig: data.publishConfig,
                 publishStatus: data.publishStatus,
                 publishError: data.publishError,
             };
             setAccount(fresh);
             setSnapshot(data.snapshot);
             setInventory(data.inventory);
-            if (intent === 'publish' && canPublish(fresh)) beginPublish(fresh);
-            else setDetailOpen(true);
+            setDetailOpen(true);
         } catch {
             message.error('Không tải được dữ liệu acc');
         } finally {
@@ -132,7 +116,7 @@ export default function AccountsTab({
     };
 
     useLiveView<any>(account && (detailOpen || publishOpen) ? `${base}/accounts/${account.id}` : null,data=> {
-        setAccount(current=>current?{...current,status:data.status,nick:data.nick,latest_snapshot_id:data.latestSnapshotId,publishConfig:data.publishConfig,publishStatus:data.publishStatus,publishError:data.publishError}:current);
+        setAccount(current=>current?{...current,status:data.status,latest_snapshot_id:data.latestSnapshotId,publishStatus:data.publishStatus,publishError:data.publishError}:current);
         setSnapshot(data.snapshot);setInventory(data.inventory);
     });
 
@@ -151,18 +135,6 @@ export default function AccountsTab({
                     allowClear
                 />
                 <Select
-                    aria-label="Lọc loại acc"
-                    className="min-w-36"
-                    placeholder="Tất cả loại acc"
-                    allowClear
-                    value={filters.usage || undefined}
-                    onChange={usage => setFilters({ ...filters, usage })}
-                    options={[
-                        { value: 'nick', label: 'Bán nguyên nick' },
-                        { value: 'warehouse', label: 'Kho đồ' },
-                    ]}
-                />
-                <Select
                     aria-label="Lọc server"
                     className="min-w-36"
                     placeholder="Tất cả server"
@@ -179,11 +151,9 @@ export default function AccountsTab({
                     value={filters.state || undefined}
                     onChange={state => setFilters({ ...filters, state })}
                     options={[
-                        { value: 'waiting', label: 'Chờ tự đăng' },
-                        { value: 'published', label: 'Nick đang bán' },
+                        { value: 'waiting', label: 'Chờ cập nhật kho' },
                         { value: 'hidden', label: 'Kho tạm ẩn khỏi shop' },
                         { value: 'attention', label: 'Cần xử lý' },
-                        { value: 'sold', label: 'Đã bán' },
                     ]}
                 />
                 <Button type="primary" onClick={() => applyFilters()}>
@@ -228,18 +198,16 @@ export default function AccountsTab({
                         render: (v, a: Account) => <><div>{servers.find(s => s.id === v)?.name_view || 'Chưa cấu hình'}</div><div className="text-xs text-slate-500">Đăng nhập: {loginServers.find(s => s.id === a.server_game_id)?.name || 'Chưa cấu hình'}</div></>,
                     },
                     {
-                        title: 'Vai trò',
+                        title: 'Trạng thái kho',
                         dataIndex: 'usage_type',
                         width: 100,
-                        render: (v, a: Account) => <><Tag>{v === 'nick' ? 'Bán nick' : 'Kho đồ'}</Tag>{a.shop_hidden && <Tooltip title="Gói đồ đã ẩn khỏi shop. Đơn đã mua vẫn được giao."><Tag color="orange">Tạm ẩn shop</Tag></Tooltip>}{(a.snapshotFailures ?? 0) >= 3 && <Tag color="red">Dừng tự quét · 3 lần lỗi</Tag>}</>,
+                        render: (v, a: Account) => <><Tag>Kho đồ</Tag>{a.shop_hidden && <Tooltip title="Gói đồ đã ẩn khỏi shop. Đơn đã mua vẫn được giao."><Tag color="orange">Tạm ẩn shop</Tag></Tooltip>}{(a.snapshotFailures ?? 0) >= 3 && <Tag color="red">Dừng tự quét · 3 lần lỗi</Tag>}</>,
                     },
                     {
                         title: 'Tin bán',
                         width: 310,
                         render: (_, a: Account) =>
-                            a.usage_type === 'nick' ? (
-                                <NickSaleSummary account={a} shopUrl={shopUrl} categories={categories} />
-                            ) : (a.loginSaleBlocked || a.publishStatus === 'login_blocked') ? (
+                            (a.loginSaleBlocked || a.publishStatus === 'login_blocked') ? (
                                 <div className="max-w-sm">
                                     <Tag color="red">{a.loginSaleBlocked ? 'Tạm ẩn bán · Cần kiểm tra đăng nhập' : 'Bị chặn đăng nhập'}</Tag>
                                     <p className="mt-1 text-xs text-red-600 dark:text-red-400">
@@ -276,15 +244,13 @@ export default function AccountsTab({
                         width: 130,
                         render: (_, a: Account) => (
                             <Space wrap>
-                                {(caps.readAccountSnapshots ||
-                                    (a.usage_type === 'nick' ? caps.publishNick : caps.manageListings)) && (
+                                {(caps.readAccountSnapshots || caps.manageListings) && (
                                     <Tooltip title="Xem dữ liệu"><Button aria-label="Xem dữ liệu" icon={<Eye size={16} />} disabled={working} onClick={() => inspect(a)} /></Tooltip>
                                 )}
                                 {canPublish(a) && (
-                                    <Tooltip title={a.usage_type === 'warehouse' ? 'Tạo gói đồ' : a.nick ? 'Sửa / đăng lại tin bán' : 'Đăng bán'}>
-                                        <Button type="primary" aria-label={a.usage_type === 'warehouse' ? 'Tạo gói đồ' : 'Sửa / đăng tin bán'}
-                                            icon={a.usage_type === 'warehouse' || !a.nick ? <Plus size={16} /> : <Pencil size={16} />}
-                                            disabled={working} onClick={() => inspect(a, a.usage_type === 'nick' ? 'publish' : 'view')} />
+                                    <Tooltip title="Tạo gói đồ">
+                                        <Button type="primary" aria-label="Tạo gói đồ" icon={<Plus size={16} />}
+                                            disabled={working} onClick={() => inspect(a)} />
                                     </Tooltip>
                                 )}
                                 {(caps.manageAccounts || caps.settings) && (
@@ -311,24 +277,6 @@ export default function AccountsTab({
                                                                       () => axios.post(`${base}/accounts/${a.id}/scan`),
                                                                       'Đã xếp hàng lấy dữ liệu',
                                                                   ),
-                                                          },
-                                                          {
-                                                              key: 'edit-account',
-                                                              label: 'Sửa tài khoản / server',
-                                                              disabled:
-                                                                  isSold(a) ||
-                                                                  a.status !== 'active' ||
-                                                                  a.usage_type !== 'nick' ||
-                                                                  !(a.nick ? caps.editNick : caps.publishNick),
-                                                              onClick: () => {
-                                                                  setEditingAccount(a);
-                                                                  editAccountForm.resetFields();
-                                                                  editAccountForm.setFieldsValue({
-                                                                      username: a.account_name,
-                                                                      serverId: a.server_id,
-                                                                      serverGameId: a.server_game_id,
-                                                                  });
-                                                              },
                                                           },
                                                           {
                                                               key: 'remove', icon: <Trash2 size={14} />, danger: true,
@@ -390,10 +338,8 @@ export default function AccountsTab({
                 selected={selected}
                 setSelected={setSelected}
                 servers={servers}
-                categories={categories}
                 caps={caps}
                 salePolicy={salePolicy}
-                shopUrl={shopUrl}
                 busy={working}
                 canPublish={canPublish}
                 onClose={() => {
@@ -409,13 +355,10 @@ export default function AccountsTab({
             <PublishModal
                 open={publishOpen}
                 account={account}
-                snapshot={snapshot}
                 selected={selected}
                 inventory={inventory}
                 form={publishForm}
                 servers={servers}
-                categories={categories}
-                caps={caps}
                 busy={working}
                 onBack={() => {
                     setPublishOpen(false);
@@ -436,16 +379,6 @@ export default function AccountsTab({
                 shopUrl={shopUrl}
                 busy={working}
                 onClose={() => setWarehouse(null)}
-                run={run}
-            />
-
-            <EditAccountModal
-                account={editingAccount}
-                form={editAccountForm}
-                servers={servers}
-                loginServers={loginServers}
-                busy={working}
-                onClose={() => setEditingAccount(null)}
                 run={run}
             />
 

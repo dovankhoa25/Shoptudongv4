@@ -18,7 +18,7 @@ php artisan migrate --path=database/migrations/2026_12_11_000002_add_account_aut
 ```
 
 4. Dùng nguyên các giá trị HMAC vàng/ngọc hiện có: `NRO_TRADING_V3_ENABLED=true`, `NRO_TRADING_V3_TOOL_ID`, `NRO_TRADING_V3_HMAC_SECRET`. Không đổi key của tool vàng/ngọc đang chạy. Key cần ít nhất 32 ký tự. Làm mới config/route cache theo quy trình triển khai; không ghi key vào JavaScript, source hoặc ảnh.
-5. Cho phép JSON request tối đa 32 MiB ở reverse proxy và PHP (`client_max_body_size 32m`, `post_max_size=32M`). Mỗi ảnh PNG đã giải mã tối đa 20 MiB, tối đa 40 triệu pixel, mỗi cạnh tối đa 16384 pixel. Mỗi bộ tối đa 200 ảnh. Đây là ảnh JSON/base64 nên `upload_max_filesize` không quyết định giới hạn này.
+5. Cho phép request tối đa 32 MiB ở reverse proxy và PHP (`client_max_body_size 32m`, `post_max_size=32M`). Giới hạn áp dụng cho cả nội dung và thông tin bộ ảnh. Mỗi ảnh PNG tối đa 20 MiB và 40 triệu pixel, mỗi cạnh tối đa 16384 pixel. Mỗi bộ tối đa 200 ảnh. `upload_max_filesize` không quyết định dung lượng gửi theo giao thức này.
 6. Đảm bảo disk `nick-staging` là kho riêng và disk media hiện có ghi được. Không công khai thư mục staging.
 7. Trong sửa danh mục, cấu hình kiểu chụp, server đăng nhập (`server_game_login`), server dùng để hiển thị thuộc tính (`servers`), và số server trong client 250 (1–20). Host/port lấy từ bảng server đăng nhập, không lấy từ file server mặc định của tool. Danh mục chưa cấu hình hoặc server bị ẩn sẽ không nhận yêu cầu tự động. Không cần sửa bảng login legacy để thêm primary key; migration mới sử dụng integer index phù hợp schema cũ.
 
@@ -30,11 +30,17 @@ QLTK nhập API gốc `https://api.shophhp.net/app/v3/`, tool ID/key HMAC đang 
 
 Trạng thái admin: `queued`, `processing`, `published`, `waiting_retry`, `rejected`, `failed`. Sai mật khẩu và chưa tạo nhân vật là `rejected`, không tạo `Nick` công khai. Dữ liệu này vẫn được giữ riêng cho admin sửa/đăng lại. Bộ ảnh không có món phù hợp (`listingReady=false`) cũng không được đăng.
 
-Tool giữ journal cục bộ cho kết quả chưa được API xác nhận. Khi lỗi upload/HTTP sau khi chụp, gửi lại đúng ảnh và kết quả; không cần đăng nhập/chụp lại. Bộ ảnh được đăng theo thứ tự `manifest.uploadImages`, với `avatar.png` đầu tiên. Không quét tất cả PNG trong thư mục để đăng.
+Tool giữ journal cục bộ cho kết quả chưa được API xác nhận. Khi lỗi upload/HTTP sau khi chụp, gửi lại đúng ảnh và kết quả; không cần đăng nhập/chụp lại. Thứ tự `manifest.uploadImages` quyết định thứ tự trên tin bán. Ảnh đầu tiên luôn là ảnh đại diện, bất kể tên tệp, thuộc tính `role` hay thứ tự truyền. Không quét tất cả PNG trong thư mục để đăng.
 
 ## API và xử lý trùng
 
-Các endpoint HMAC dưới `/app/v3/account-auto/`: `POST claim`, `POST jobs/{id}/heartbeat`, `POST jobs/{id}/images`, `POST jobs/{id}/complete`, `GET jobs/{id}/receipt`. Chữ ký dùng đúng canonical URI/body, timestamp và nonce của `TradingHmac`; ảnh base64 cũng nằm trong body được ký.
+Các endpoint HMAC dưới `/app/v3/account-auto/` gồm `POST claim`, `POST jobs/{id}/heartbeat`, `POST jobs/{id}/images`, `POST jobs/{id}/images/batch`, `POST jobs/{id}/complete` và `GET jobs/{id}/receipt`. Chữ ký `TradingHmac` dùng toàn bộ nội dung request, bao gồm từng byte ảnh.
+
+### Gửi bộ ảnh trong một request
+
+Cập nhật backend và làm mới cache route trước khi nâng cấp tool. Phiên bản hỗ trợ tải theo lô trả `data.imageBatchVersion=1` và `data.imageBatchMaxBytes` khi đọc receipt. Giới hạn là mức nhỏ hơn giữa 32 MiB và `post_max_size` nếu PHP có giới hạn. Tool cũ tiếp tục dùng `/images` dạng JSON/base64. Không cần migration mới cho tính năng này.
+
+`POST jobs/{id}/images/batch` dùng `application/octet-stream`. Bốn byte đầu là số nguyên không dấu big-endian ghi độ dài JSON UTF-8, tối đa 512 KiB. Sau JSON là dữ liệu PNG nối theo đúng thứ tự của danh sách `images` trong request. JSON gồm `leaseToken`, `workerInstance` và `images`. Mỗi phần tử chứa `index` (vị trí trên tin từ 0), `name`, `sha256` và `bytes`. Phản hồi `data.images` trả các cặp `index` và `id`. Nếu gặp HTTP 413, chia bộ ảnh thành các lô nhỏ hơn, giữ nguyên chỉ số từng ảnh. Dùng các ID theo thứ tự vị trí khi gọi `/complete`. Không đăng tin khi thiếu ảnh.
 
 Lease hiện tại 3 phút; heartbeat mặc định mỗi 20 giây. Khi hết lease, yêu cầu chuyển sang chờ admin đăng lại. Tool không được hoàn thành/renew lượt cũ sau khi admin đã tạo lượt mới. Claim lặp cùng worker khi lease còn hiệu lực trả lại đúng job/token cũ để phục hồi response bị mất. Upload lặp cùng index/hash trả cùng ID. Complete lặp cùng payload trả cùng Nick; payload khác hoặc token cũ bị từ chối. Hết lease và trạng thái terminal vẫn có thể đọc receipt bằng worker/token tương ứng. Không đăng lại một job đã published.
 

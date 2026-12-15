@@ -11,15 +11,9 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
-use Inertia\Inertia;
 
 class NickPublicationController extends Controller
 {
-    public function create(Request $request)
-    {
-        return app(NickController::class)->create($request)->with('backgroundUpload', true);
-    }
-
     public function upload(Request $request, NickPublicationService $service)
     {
         $request->validate(['image' => 'required|file|image|mimes:jpg,jpeg,png,gif,webp|max:5120']);
@@ -54,11 +48,7 @@ class NickPublicationController extends Controller
         $publications = $this->summaryQuery()
             ->when(! $request->user()->canViewAllAdminData(), fn ($q) => $q->where('user_id', $request->user()->id))
             ->orderByDesc('id')->paginate(20)->through(fn ($publication) => $this->summary($publication));
-        if ($request->expectsJson()) {
-            return response()->json(['publications' => $publications]);
-        }
-
-        return Inertia::render('Admin/Nicks/Publications', ['publications' => $publications]);
+        return response()->json(['publications' => $publications]);
     }
 
     public function retry(Request $request, string $uuid, NickPublicationService $service)

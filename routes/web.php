@@ -24,7 +24,6 @@ use App\Http\Controllers\Admin\GoldPriceController;
 use App\Http\Controllers\Admin\ImportController;
 use App\Http\Controllers\Admin\NickBulkUpdateController;
 use App\Http\Controllers\Admin\NickController;
-use App\Http\Controllers\Admin\NickPublicationController;
 use App\Http\Controllers\Admin\OrderController;
 use App\Http\Controllers\Admin\RandomBoxController;
 use App\Http\Controllers\Admin\RandomNickController;
@@ -377,22 +376,13 @@ Route::prefix('admin')
 
             Route::prefix('accounts')->name('accounts.')->group(function () {
                 Route::get('/auto/config', [\App\Http\Controllers\Admin\AccountAutoController::class, 'config'])
-                    ->middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage, Permission::CategoriesManage))->name('auto.config');
+                    ->middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage))->name('auto.config');
                 Route::middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage))->group(function () {
                     $controller = \App\Http\Controllers\Admin\AccountAutoController::class;
                     Route::get('/auto', [$controller, 'index'])->name('auto.index');
                     Route::post('/auto', [$controller, 'store'])->name('auto.store');
                     Route::patch('/auto/{id}', [$controller, 'update'])->whereNumber('id')->name('auto.update');
                     Route::post('/auto/{id}/retry', [$controller, 'retry'])->whereNumber('id')->name('auto.retry');
-                });
-                Route::middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage))->group(function () {
-                    Route::get('/create-background', [NickPublicationController::class, 'create'])->name('create-background');
-                    Route::post('/media-uploads', [NickPublicationController::class, 'upload'])->middleware('throttle:180,1')->name('media-uploads.store');
-                    Route::delete('/media-uploads/{id}', [NickPublicationController::class, 'removeUpload'])->name('media-uploads.destroy');
-                    Route::get('/media-publications', [NickPublicationController::class, 'index'])->name('media-publications.index');
-                    Route::post('/media-publications', [NickPublicationController::class, 'store'])->middleware('throttle:30,1')->name('media-publications.store');
-                    Route::post('/media-publications/{uuid}/retry', [NickPublicationController::class, 'retry'])->middleware('throttle:30,1')->name('media-publications.retry');
-                    Route::delete('/media-publications/{uuid}', [NickPublicationController::class, 'cancel'])->name('media-publications.cancel');
                 });
                 // Route::get('/', [NickController::class, 'index'])
                 //     ->middleware(Permission::middleware(Permission::NicksView, Permission::NicksManage))
@@ -411,8 +401,7 @@ Route::prefix('admin')
                     ))
                     ->name('index');
 
-                // Mặc định mở form đăng nền
-                Route::get('/create', [NickPublicationController::class, 'create'])
+                Route::get('/create', [NickController::class, 'create'])
                     ->middleware(Permission::middleware(
                         Permission::NicksCreate,
                         Permission::NicksManage

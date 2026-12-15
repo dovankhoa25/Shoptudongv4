@@ -1,7 +1,6 @@
 <?php
 namespace App\Services;
 
-use App\Models\Category;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -26,34 +25,28 @@ class NroAccountImport
         NroShopService::require(count(array_filter($lines, fn ($line) => trim($line) !== '')) <= 200, 'Mỗi lần nhập tối đa 200 acc.');
         $servers = DB::table('servers')->where('status', true)->get(['id', 'name', 'name_view']);
         $loginServers = DB::table('server_game_login')->get(['id', 'name']);
-        $categories = ($user->canViewAllAdminData() ? Category::query() : $user->categories()->wherePivot('can_post', true))
-            ->where('template', 'default')->where('status', 'active')->get(['categories.id', 'categories.name', 'categories.slug']);
         $rows = []; $seen = [];
         foreach ($lines as $index => $line) {
             if (trim($line) === '') continue;
             $row = ['line' => $index + 1, 'status' => 'invalid', 'message' => ''];
             try {
                 $parts = str_getcsv($line, '|', '"', '');
-                NroShopService::require(count($parts) >= 5 && count($parts) <= 9, 'Cần 5–9 cột ngăn bằng | theo mẫu.');
-                $parts = array_pad($parts, 9, '');
-                [$username, $password, $svView, $svLogin, $type, $category, $price, $description, $imageUrl] = $parts;
+                NroShopService::require(count($parts) >= 4 && count($parts) <= 9, 'Nhập tài khoản|mật khẩu|server hiển thị|server đăng nhập.');
+                [$username, $password, $svView, $svLogin] = $parts;
+                // Older warehouse TXT files used a fifth column of 1 and up to four empty columns.
+                NroShopService::require(count($parts) === 4 || (trim($parts[4]) === '1' && !array_filter(array_slice($parts, 5), fn ($cell) => trim($cell) !== '')),
+                    'Chỉ nhập acc kho đồ tại đây. Để đăng nick, vào mục Đăng acc tự động.');
                 // Password is intentionally not trimmed, included in preview, logs or error messages.
-                $username = trim($username); $type = trim($type);
-                NroShopService::require(in_array($type, ['0', '1'], true), 'Loại acc phải là 0 (bán nick) hoặc 1 (kho đồ).');
+                $username = trim($username);
                 $server = $this->resolve($servers, trim($svView), ['name_view', 'name'], 'Server hiển thị');
                 $login = $this->resolve($loginServers, trim($svLogin), ['name'], 'Server đăng nhập');
-                $input = ['username' => $username, 'password' => $password, 'serverId' => $server->id, 'serverGameId' => $login->id, 'usageType' => $type === '0' ? 'nick' : 'warehouse'];
-                if ($type === '0') {
-                    $cat = $this->resolve($categories, trim($category), ['name', 'slug'], 'Danh mục');
-                    $input += ['categoryId' => $cat->id, 'price' => trim($price), 'description' => $description, 'imageUrl' => trim($imageUrl) ?: null];
-                    $row['categoryName'] = $cat->name;
-                }
-                $v = $this->registration->validate($user, $input);
+                $input = ['username' => $username, 'password' => $password, 'serverId' => $server->id, 'serverGameId' => $login->id, 'usageType' => 'warehouse'];
+                $this->registration->validate($user, $input);
                 $key = Str::lower($username).'|'.$login->id;
                 NroShopService::require(!isset($seen[$key]), 'Acc và server bị lặp trong danh sách này.');
                 DB::transaction(fn () => $this->registration->available($username, $login->id));
                 $seen[$key] = true;
-                $row += ['username' => $username, 'serverName' => $server->name_view ?: $server->name, 'loginServerName' => $login->name, 'usageType' => $input['usageType'], 'price' => isset($v['price']) ? (int) $v['price'] : null];
+                $row += ['username' => $username, 'serverName' => $server->name_view ?: $server->name, 'loginServerName' => $login->name, 'usageType' => $input['usageType']];
                 if ($commit) {
                     $account = $this->registration->create($user, $input);
                     $row['accountId'] = $account->id;

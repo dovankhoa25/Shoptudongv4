@@ -18,7 +18,6 @@ import type { PageProps, Stats } from './types';
 
 const EMPTY_STATS: Stats = {
     total: 0,
-    nick: 0,
     warehouse: 0,
     attention: 0,
     reviewJobs: 0,
@@ -35,7 +34,6 @@ export default function NroShop({
     accountFilters = {},
     accountPagination,
     accounts,
-    categories,
     canReconcile,
     capabilities: caps,
     servers,
@@ -81,9 +79,7 @@ export default function NroShop({
         router.get(base, { ...filter, page: 1 }, { preserveState: true, preserveScroll: true });
 
     const cards = [
-        { label: 'Tất cả acc', value: stats.total, filter: {} },
-        { label: 'Bán nguyên nick', value: stats.nick, filter: { usage: 'nick' } },
-        { label: 'Kho đồ', value: stats.warehouse, filter: { usage: 'warehouse' } },
+        { label: 'Tài khoản kho', value: stats.total, filter: {} },
         { label: 'Acc cần xử lý', value: stats.attention, filter: { state: 'attention' }, alert: stats.attention > 0 },
     ];
 
@@ -99,7 +95,6 @@ export default function NroShop({
                     initialFilters={accountFilters}
                     servers={servers}
                     loginServers={loginServers}
-                    categories={categories}
                     caps={caps}
                     salePolicy={salePolicy}
                     shopUrl={shopUrl}
@@ -148,7 +143,6 @@ export default function NroShop({
                     onImported={() => applyAccountFilter({})}
                     servers={servers}
                     loginServers={loginServers}
-                    categories={categories}
                 />
             )}
 
@@ -168,10 +162,8 @@ export default function NroShop({
             <AddAccountModal
                 open={adding}
                 form={accountForm}
-                caps={caps}
                 servers={servers}
                 loginServers={loginServers}
-                categories={categories}
                 busy={busy}
                 onClose={() => setAdding(false)}
                 run={run}
@@ -180,7 +172,7 @@ export default function NroShop({
             <div className="space-y-4 p-2">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                        <h1 className="text-xl font-bold">Acc &amp; kho đồ NRO</h1>
+                        <h1 className="text-xl font-bold">Kho đồ NRO</h1>
                         <p className="mt-1 text-xs text-slate-500">
                             Theo dõi tài khoản, tin bán và công việc lấy dữ liệu.
                         </p>
@@ -210,7 +202,7 @@ export default function NroShop({
                                         setAdding(true);
                                     }}
                                 >
-                                    Thêm acc game
+                                    Thêm acc kho
                                 </Button>
                             </>
                         )}
@@ -218,7 +210,7 @@ export default function NroShop({
                 </div>
 
                 {caps.accounts && (
-                    <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                    <div className="grid grid-cols-2 gap-2">
                         {cards.map(card => (
                             <button
                                 key={card.label}
@@ -262,18 +254,8 @@ export default function NroShop({
                             label: 'Cách thêm acc và đăng bán',
                             children: (
                                 <div className="space-y-2 text-xs leading-5">
-                                    <p>
-                                        <strong>Bán nguyên nick:</strong> chọn danh mục và giá khi thêm acc; tool lấy dữ
-                                        liệu game rồi tự đăng tin.
-                                    </p>
-                                    <p>
-                                        <strong>Kho đồ:</strong> tool lấy dữ liệu, bạn chọn món trong kho để tạo gói bán
-                                        lẻ.
-                                    </p>
-                                    <p>
-                                        <strong>Dữ liệu game</strong> (trước gọi là snapshot) không hết hạn theo thời
-                                        gian. Sau mỗi thay đổi tồn kho, tool sẽ tự cập nhật lại.
-                                    </p>
+                                    <p>Thêm acc kho hoặc nhập danh sách TXT. Khi tool lấy đủ dữ liệu, chọn vật phẩm và tạo gói bán.</p>
+                                    <p>Khi hoàn đơn, các món chưa giao sẽ được giải phóng. Tool sẽ lấy lại dữ liệu nếu tồn kho chưa được xác nhận.</p>
                                 </div>
                             ),
                         },

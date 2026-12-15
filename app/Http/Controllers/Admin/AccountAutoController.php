@@ -15,12 +15,19 @@ class AccountAutoController extends Controller
     public function config(Request $r)
     {
         $user = $r->user();
-        $categories = Category::where('template', 'default')
-            ->when(!$user->canViewAllAdminData() && !$user->can('categories.manage'), fn ($q) =>
+        $categories = Category::where('template', 'default')->where('status', 'active')
+            ->whereIn('id', array_keys(AccountAutoService::TYPES))
+            ->when(!$user->canViewAllAdminData(), fn ($q) =>
                 $q->whereHas('users', fn ($u) => $u->where('users.id', $user->id)->where('category_user.can_post', true)))
-            ->get(['id', 'name', 'status', 'auto_capture_type', 'auto_server_game_id', 'auto_server_id', 'auto_server_index']);
+            ->orderBy('id')->get(['id', 'name'])
+            ->map(fn ($category) => ['id' => $category->id, 'name' => $category->name,
+                'capture_type' => AccountAutoService::TYPES[$category->id]]);
         return response()->json(['success' => true, 'data' => ['categories' => $categories,
-            'loginServers' => ServerGameLogin::get(['id', 'name', 'ip', 'port']),
+            'loginServers' => ServerGameLogin::with('displayServer')->orderBy('id')->get()->map(fn ($server) => [
+                ...$server->only(['id', 'name', 'ip', 'port', 'server_id']),
+                'display_server_name' => $server->displayServer?->name_view ?: $server->displayServer?->name,
+                'available' => $server->canAutoPublish(),
+            ]),
             'servers' => Server::get(['id', 'name', 'name_view', 'status'])]])->header('Cache-Control', 'no-store');
     }
 
@@ -55,7 +62,7 @@ class AccountAutoController extends Controller
             abort_if(in_array($job->status, ['published', 'processing'], true), 409, 'Không sửa acc đã đăng hoặc đang xử lý.');
             $owner = User::findOrFail($job->user_id);
             User::whereKey($owner->id)->lockForUpdate()->firstOrFail();
-            $v = $service->input($owner, [...Arr::only($job->getAttributes(), ['account_name', 'price', 'description', 'category_id', 'future_chest']), ...$r->all()], true);
+            $v = $service->input($owner, [...Arr::only($job->getAttributes(), ['account_name', 'price', 'description', 'category_id', 'future_chest', 'server_game_id']), ...$r->all()], true);
             unset($v['request_id']);
             $key = $service->activeKey($owner, $v);
             if (AccountAutoJob::where('active_key', $key)->where('id', '!=', $id)->exists())
@@ -75,7 +82,7 @@ class AccountAutoController extends Controller
             abort_if(in_array($job->status, ['published', 'processing'], true), 409, 'Acc đã đăng hoặc vẫn đang được xử lý.');
             $owner = User::findOrFail($job->user_id);
             User::whereKey($owner->id)->lockForUpdate()->firstOrFail();
-            $v = $service->input($owner, [...Arr::only($job->getAttributes(), ['account_name', 'price', 'description', 'category_id', 'future_chest'])], true);
+            $v = $service->input($owner, [...Arr::only($job->getAttributes(), ['account_name', 'price', 'description', 'category_id', 'future_chest', 'server_game_id'])], true);
             $key = $service->activeKey($owner, $v);
             abort_if(AccountAutoJob::where('active_key', $key)->where('id', '!=', $id)->exists(), 409, 'Acc đang được xử lý ở một dòng khác.');
             $job->forceFill([...$v, 'status' => 'queued', 'active_key' => $key, 'capture_key' => null, 'claim_key' => null,

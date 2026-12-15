@@ -8,10 +8,13 @@ use Illuminate\Support\Facades\Route;
 Route::middleware([TradingHmac::class, 'throttle:3000,1,trading-v3:'])->group(function (): void {
     Route::post('tool/activate',[\App\Http\Controllers\AppAuto\VersionThree\UnifiedToolController::class,'activate']);
     Route::prefix('account-auto')->group(function (): void {
+        Route::post('sync', [\App\Http\Controllers\AppAuto\VersionThree\AccountAutoSyncController::class, 'sync']);
+        Route::post('jobs/{id}/resume-upload', [\App\Http\Controllers\AppAuto\VersionThree\AccountAutoSyncController::class, 'resumeUpload'])->whereNumber('id');
         $controller = \App\Http\Controllers\AppAuto\VersionThree\AccountAutoController::class;
         Route::post('claim', [$controller, 'claim']);
         Route::post('jobs/{id}/heartbeat', [$controller, 'heartbeat'])->whereNumber('id');
         Route::post('jobs/{id}/images', [$controller, 'image'])->whereNumber('id');
+        Route::post('jobs/{id}/images/batch', [$controller, 'imageBatch'])->whereNumber('id');
         Route::post('jobs/{id}/complete', [$controller, 'complete'])->whereNumber('id');
         Route::get('jobs/{id}/receipt', [$controller, 'receipt'])->whereNumber('id');
     });

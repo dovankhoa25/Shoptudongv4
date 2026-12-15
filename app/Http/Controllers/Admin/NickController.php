@@ -122,8 +122,7 @@ class NickController extends Controller
         ])->exists();
 
         if ($exists) {
-            // return redirect()->back()->with('error', 'Nick đã tồn tại!');
-            abort(403, 'Nick đã tồn tại!.');
+            return back()->withErrors(['account_name' => 'Nick này đã được đăng bán trong danh mục.']);
         }
         $canPost = $user->canViewAllAdminData()
             || $user->categories()
@@ -212,17 +211,6 @@ class NickController extends Controller
                 }
             }
 
-            if ($request->filled('image_urls')) {
-                $urls = json_decode($request->input('image_urls'), true);
-                foreach ($urls as $index => $url) {
-                    $media = $nick->addMediaFromUrl($url)->toMediaCollection('images');
-
-                    if (! $mainImageUrl && $index === 0) {
-                        $mainImageUrl = $media->getUrl();
-                    }
-                }
-            }
-
             // Gán snapshot
             if ($mainImageUrl) {
                 $nick->image = $mainImageUrl;
@@ -238,7 +226,7 @@ class NickController extends Controller
         } catch (\Exception $e) {
             DB::rollBack();
 
-            return redirect()->back()->with('error', \App\Support\PublicError::message($e));
+            return redirect()->back()->withErrors(['images' => \App\Support\PublicError::message($e)]);
         }
     }
 
@@ -325,7 +313,7 @@ class NickController extends Controller
     {
         $this->authorize('update', $nick);
         if ($nick->game_account_id && ($request->input('account_name') !== $nick->account_name || $request->input('account_password') !== $nick->account_password)) {
-            return redirect()->back()->with('error', 'Nick gắn snapshot: cập nhật mật khẩu tại Kho NRO để đồng bộ với tool. Tài khoản phải giữ đúng acc nguồn.');
+            return redirect()->back()->with('error', 'Tin cũ gắn với dữ liệu game. Giữ nguyên tài khoản và mật khẩu khi sửa tin.');
         }
 
         if ($nick->status !== 'not_sold') {

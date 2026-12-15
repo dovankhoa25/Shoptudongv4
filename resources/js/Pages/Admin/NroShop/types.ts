@@ -7,25 +7,6 @@ export type NroOrderFlow = {
 
 import type { NroItem } from '@/Components/Nro/NroSnapshot';
 
-export type NickListing = {
-    id: number;
-    status: string;
-    price: string;
-    description: string;
-    categoryId: number;
-    categoryName?: string;
-    categorySlug?: string;
-    categoryActive: boolean;
-    snapshotId?: number;
-};
-
-export type PublishConfig = {
-    categoryId: number;
-    price: number;
-    description?: string;
-    attributeSelections?: Record<string, number | null>;
-};
-
 export type Account = {
     flow?: { data: string; dataLabel: string; login: string; loginLabel: string; visibility: string; activityLabel: string; online: boolean };
     id: number;
@@ -50,8 +31,6 @@ export type Account = {
     publishStatus?: string;
     publishError?: string;
     loginSaleBlocked?: boolean;
-    publishConfig?: PublishConfig;
-    nick: NickListing | null;
     listingCounts: { total: number; active: number } | null;
 };
 
@@ -80,6 +59,7 @@ export type Listing = {
     price: string;
     available: number;
     stockAvailable?: number;
+    needsSync?: boolean;
     stockMode?: 'fixed' | 'auto';
     packagesRemaining?: number;
     policyBlocked?: boolean;
@@ -143,11 +123,10 @@ export type WorkerKey = {
     accepts_delivery: boolean;
 };
 
-export type AccountFilters = { q?: string; usage?: string; server?: number; state?: string };
+export type AccountFilters = { q?: string; server?: number; state?: string };
 
 export type Stats = {
     total: number;
-    nick: number;
     warehouse: number;
     attention: number;
     reviewJobs: number;
@@ -161,7 +140,6 @@ export type Stats = {
 
 export type Server = { id: number; name: string; name_view: string };
 export type LoginServer = { id: number; name: string };
-export type Category = { id: number; name: string };
 export type Capabilities = Record<string, boolean>;
 
 /** Shape every tab endpoint returns. */
@@ -177,6 +155,5 @@ export type PageProps = {
     servers: Server[];
     loginServers: LoginServer[];
     accounts: Account[];
-    categories: Category[];
     canReconcile: boolean;
 };

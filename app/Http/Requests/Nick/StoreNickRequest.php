@@ -16,6 +16,10 @@ class StoreNickRequest extends FormRequest
     }
     public function failedValidation(\Illuminate\Contracts\Validation\Validator $validator)
     {
+        if ($this->header('X-Inertia')) {
+            parent::failedValidation($validator);
+        }
+
         throw new HttpResponseException(response()->json([
             'success' => false,
             'errors' => $validator->errors(),
@@ -41,7 +45,7 @@ class StoreNickRequest extends FormRequest
             'attribute_cache_json.*.option_value' => 'nullable|string',
 
             // File upload:
-            'images' => 'nullable|array|max:20',
+            'images' => 'required|array|min:1|max:20',
             'images.*' => 'file|image|max:5120', // max 5MB mỗi file
 
             // Uploaded files only; old clients must not trigger remote imports.
@@ -61,6 +65,7 @@ class StoreNickRequest extends FormRequest
             'category_id.exists' => 'Danh mục không tồn tại.',
             'images.*.image' => 'Tệp tải lên phải là hình ảnh.',
             'images.*.max' => 'Mỗi tệp ảnh tối đa 5MB.',
+            'images.required' => 'Vui lòng chọn ít nhất một ảnh từ máy.',
             'images.max' => 'Mỗi nick được đăng tối đa 20 ảnh.',
             'image_urls.prohibited' => \App\Services\SafeImageDownloader::DISABLED_MESSAGE,
         ];

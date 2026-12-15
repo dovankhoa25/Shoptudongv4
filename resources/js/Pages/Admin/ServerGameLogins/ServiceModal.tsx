@@ -1,7 +1,7 @@
 // Admin/Servers/ServerModal.tsx - Server Modal Component with Ant Design
 import React, { useState, useEffect } from 'react';
 import { router } from "@inertiajs/react";
-import { Modal, Form, Input, Switch, Button, message } from 'antd';
+import { Modal, Form, Input, Select, InputNumber, Button, message } from 'antd';
 import { CloudServerOutlined, SaveOutlined } from '@ant-design/icons';
 import { IServerGameLogin } from '@/InterFaces/servergamelogin';
 
@@ -10,15 +10,17 @@ interface ServerModalProps {
     open: boolean;
     onClose: () => void;
     server: IServerGameLogin | null;
+    displayServers: { id: number; name: string; name_view?: string; status: boolean | number }[];
 }
 
 interface FormData {
     name: string;
     ip: string;
-    port: string;
+    port: number;
+    server_id?: number | null;
 }
 
-export default function ServerModal({ open, onClose, server }: ServerModalProps) {
+export default function ServerModal({ open, onClose, server, displayServers }: ServerModalProps) {
     const [form] = Form.useForm<FormData>();
     const [loading, setLoading] = useState(false);
 
@@ -29,7 +31,8 @@ export default function ServerModal({ open, onClose, server }: ServerModalProps)
                 form.setFieldsValue({
                     name: server.name,
                     ip: server.ip,
-                    port: server.port,
+                    port: Number(server.port),
+                    server_id: server.server_id,
                 });
             } else {
                 form.resetFields();
@@ -47,6 +50,7 @@ export default function ServerModal({ open, onClose, server }: ServerModalProps)
             name: values.name.trim(),
             ip: values.ip.trim(),
             port: values.port,
+            server_id: values.server_id ?? null,
         };
 
         const url = server
@@ -68,7 +72,7 @@ export default function ServerModal({ open, onClose, server }: ServerModalProps)
             onError: (errors) => {
                 console.error('Submission errors:', errors);
 
-                const validFields: (keyof FormData)[] = ['name', 'ip', 'port'];
+                const validFields: (keyof FormData)[] = ['name', 'ip', 'port', 'server_id'];
                 const formErrors = Object.keys(errors)
                     .filter((key): key is keyof FormData => validFields.includes(key as keyof FormData))
                     .map(key => ({
@@ -144,7 +148,7 @@ export default function ServerModal({ open, onClose, server }: ServerModalProps)
                         placeholder="Nhập tên server"
                         size="large"
                         showCount
-                        maxLength={255}
+                        maxLength={100}
                         prefix={<CloudServerOutlined className="text-gray-400" />}
                     />
                 </Form.Item>
@@ -164,28 +168,17 @@ export default function ServerModal({ open, onClose, server }: ServerModalProps)
                         placeholder="Nhập ip"
                         size="large"
                         showCount
-                        maxLength={255}
+                        maxLength={100}
                         prefix={<CloudServerOutlined className="text-gray-400" />}
                     />
                 </Form.Item>
 
-                {/* Name view*/}
-                <Form.Item
-                    label="server port"
-                    name="port"
-                    rules={[
-                        { required: true, message: 'Vui lòng nhập tên port!' },
-                        { min: 2, message: 'port server phải có ít nhất 2 ký tự!' },
-                        { max: 255, message: 'port server không được vượt quá 255 ký tự!' },
-                    ]}
-                >
-                    <Input
-                        placeholder="Nhập port"
-                        size="large"
-                        showCount
-                        maxLength={255}
-                        prefix={<CloudServerOutlined className="text-gray-400" />}
-                    />
+                <Form.Item label="Port đăng nhập" name="port" rules={[{ required: true, type: 'number', min: 1, max: 65535, message: 'Nhập port từ 1 đến 65535.' }]}>
+                    <InputNumber className="w-full" min={1} max={65535} precision={0} />
+                </Form.Item>
+                <Form.Item label="Server hiển thị trên tin bán" name="server_id" extra="Nhiều server đăng nhập có thể cùng một server hiển thị. Ví dụ 8, 9, 10 sao cùng thuộc Vũ Trụ Gộp (8910). Để trống thì chưa dùng được cho đăng acc tự động.">
+                    <Select allowClear showSearch optionFilterProp="label" placeholder="Chọn server hiển thị"
+                        options={displayServers.map(item => ({ value: item.id, label: (item.name_view || item.name) + (item.status ? '' : ' · Đang tắt') }))} />
                 </Form.Item>
 
                 {/* Submit Buttons */}

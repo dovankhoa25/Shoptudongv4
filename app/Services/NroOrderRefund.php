@@ -77,6 +77,8 @@ class NroOrderRefund
             $lines = DB::table('item_order_items')->where('order_id', $id)->get();
             NroShopService::require($lines->contains(fn($i)=>$i->delivered < $i->quantity), 'Đơn đã giao đủ, không còn phần chưa giao để hoàn.');
             NroShopService::require($amount >= 1 && $amount <= (int)$o->price - (int)$o->refund_amount, 'Số tiền hoàn vượt tiền còn lại của đơn.');
+            $needsVerification = NroRoundRecovery::pending($id)
+                || DB::table('nro_worker_jobs')->where('order_id', $id)->where('status', 'review')->exists();
             $partial = $lines->contains(fn($i)=>$i->delivered > 0);
             NroShopService::require($admin || !$partial, 'Đơn đã nhận một phần: tiếp tục nhận đủ, không thể hoàn tiền.');
             if (!$admin) NroShopService::require($amount === (int)$o->price, 'Khách hủy đơn: phải hoàn đủ tiền đơn.');
@@ -97,13 +99,22 @@ class NroOrderRefund
             DB::table('item_orders')->where('id',$id)->update(NroOrderFlow::terminalChanges('refunded',$amount));
             NroOrderFlow::closeExecution($id,'refunded');
             $listing = DB::table('item_listings')->where('id',$o->listing_id)->lockForUpdate()->first();
-            if (!$partial && $listing && $listing->stock_mode === 'fixed' && $listing->status !== 'archived') {
+            // Orders reserve stock on purchase. Progress already deducts the items handed over.
+            // Releasing reservations restores automatic stock. Fixed listings also need their quota back.
+            $packages = max(1, (int) ($o->package_quantity ?? 1));
+            $returned = $lines->min(function ($line) use ($packages) {
+                $quantity = (int) $line->quantity;
+                if ($quantity < $packages || $quantity % $packages !== 0) return 0;
+                return intdiv(max(0, $quantity - (int) $line->delivered), intdiv($quantity, $packages));
+            });
+            if ($returned > 0 && $listing && $listing->stock_mode === 'fixed' && $listing->status !== 'archived') {
                 DB::table('item_listings')->where('id',$listing->id)->update([
-                    'packages_remaining'=>(int)($listing->packages_remaining ?? 0)+(int)($o->package_quantity ?? 1),
+                    'packages_remaining'=>(int)($listing->packages_remaining ?? 0) + $returned,
                     'status'=>$listing->status === 'sold' ? 'active' : $listing->status, 'updated_at'=>now(),
                 ]);
             }
-            $account->update(['last_synced_at'=>null]);
+            // Never certify stale stock or re-sell an unconfirmed transfer before a new scan.
+            if ($needsVerification) $account->update(['last_synced_at' => null]);
         }, 3);
         ApiCache::clearGroup('public:nro-shop:listings');
     }

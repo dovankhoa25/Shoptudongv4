@@ -16,9 +16,10 @@ import { IServerGameLogin } from '@/InterFaces/servergamelogin';
 
 
 export default function ServerPage() {
-    const { servers: servers, filters: serverFilters } = usePage<
+    const { servers: servers, filters: serverFilters, displayServers } = usePage<
         PageProps & {
             servers: PaginatedData<IServerGameLogin>;
+            displayServers: { id: number; name: string; name_view?: string; status: boolean | number }[];
             filters: { search?: string; per_page?: number };
         }
     >().props;
@@ -157,6 +158,7 @@ export default function ServerPage() {
                 </div>
             )
         },
+        { key: 'display_server_name', title: 'Server hiển thị trên tin bán', width: 220, render: (name: string | null) => <span>{name || 'Chưa liên kết'}</span> },
         {
             key: 'created_at',
             title: 'Ngày tạo',
@@ -224,6 +226,7 @@ export default function ServerPage() {
                 open={modalOpen}
                 onClose={handleCloseModal}
                 server={selectedServer}
+                displayServers={displayServers}
             />
         </>
     );

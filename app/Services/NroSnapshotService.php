@@ -127,9 +127,8 @@ class NroSnapshotService
                 if ($account->login_sale_blocked || $account->login_failure_kind) $account->update(['login_sale_blocked'=>false,'login_failure_kind'=>null]);
                 DB::table('item_orders')->where('account_id',$account->id)->whereIn('failure_code',['login_failed','account_locked'])->where('failure_role','sender')->where('status','awaiting_receipt')->where('cancel_requested',false)->update(['failure_code'=>null,'failure_role'=>null,'public_failure'=>null,'login_retry_at'=>null,'delivery_message'=>'Acc kho đã được kiểm tra. Bạn có thể nhận tiếp.','updated_at'=>now()]);
                 NroRoundRecovery::resumeAccount((int)$account->id);
-                if ($account->publish_status === 'login_blocked') $account->update(['publish_status'=>null,'publish_error'=>null]);
+                if (in_array($account->publish_status, ['login_blocked', 'waiting_snapshot', 'scan_failed'], true)) $account->update(['publish_status'=>null,'publish_error'=>null]);
             }
-            if ($payload['completeness']['bag'] && $payload['completeness']['chest'] && $payload['completeness']['equipped'] && $account->publish_status === 'scan_failed') $account->update(['publish_status'=>null,'publish_error'=>null]);
             $account->update(['snapshot_failures' => ($payload['completeness']['bag'] && $payload['completeness']['chest'] && $payload['completeness']['equipped']) ? 0 : $account->snapshot_failures, 'latest_snapshot_id' => $snapshot->id, 'last_synced_at' => ($payload['completeness']['bag'] && $payload['completeness']['chest'] && $payload['completeness']['equipped']) ? $snapshot->captured_at : null, 'character_name' => $data['character']['name']]);
             if ($payload['completeness']['bag'] && $payload['completeness']['chest'] && $payload['completeness']['equipped']) {
                 foreach(DB::table('item_orders')->where('account_id',$account->id)->where('failure_code','missing_items')->where('status','awaiting_receipt')->where('cancel_requested',false)->get() as $order) {

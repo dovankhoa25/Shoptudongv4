@@ -94,16 +94,57 @@ class NroPackageStockTest extends TestCase
         $this->snapshot(250);$this->assertSame(0,$this->available($next));
         $this->account->update(['shop_hidden'=>false]);$this->assertSame(150,$this->available($next));
     }
-    public function test_refund_restores_quota_once_but_waits_for_confirmed_stock(): void
+    public function test_refund_restores_quota_once_without_invalidating_confirmed_stock(): void
     {
         $id=$this->listing('fixed',3,5);$buyer=User::factory()->create(['balance'=>100000]);$order=$this->buy($id,2,$buyer);
         $admin=User::factory()->create();$admin->assignRole('admin');$admin->givePermissionTo(['nro-accounts.manage','item-listings.manage']);
         app(\App\Services\NroOrderRefund::class)->run($order,$admin,1200,'Hoàn theo quyết định của quản trị viên');
         app(\App\Services\NroOrderRefund::class)->run($order,$admin,1200,'Hoàn theo quyết định của quản trị viên');
-        $this->assertEquals(99200,$buyer->fresh()->balance);$this->assertSame(0,$this->available($id));
+        $this->assertEquals(99200,$buyer->fresh()->balance);$this->assertSame(3,$this->available($id));
         $this->assertDatabaseHas('item_listings',['id'=>$id,'packages_remaining'=>3]);
         $this->snapshot(0);$this->assertSame(0,$this->available($id));$this->snapshot(100);$this->assertSame(3,$this->available($id));
     }
+    public function test_admin_refund_releases_only_this_order_and_returns_to_public_catalog(): void
+    {
+        $id = $this->listing('auto');
+        $this->buy($id, 18);
+        $order = $this->buy($id, 82);
+        $this->assertSame(0, $this->available($id));
+        $this->getJson('/api/nro-shop/listings')->assertOk()->assertJsonCount(0, 'data');
+        $admin = User::factory()->create(); $admin->assignRole('admin');
+        foreach ([1, 2] as $_) app(\App\Services\NroOrderRefund::class)->run($order, $admin, 82000, 'Hoàn trước khi giao');
+        $this->assertSame(82, $this->available($id));
+        $this->getJson('/api/nro-shop/listings')->assertOk()->assertJsonPath('data.0.available',82);
+        $this->buy($id, 82);
+        $this->assertSame(0, $this->available($id));
+    }
+
+    public function test_partial_fixed_refund_only_reopens_whole_undelivered_packages(): void
+    {
+        $id = $this->listing('fixed', 3, 5);
+        $order = $this->buy($id, 3);
+        DB::table('item_order_items')->where('order_id', $order)->update(['delivered'=>6]);
+        DB::table('item_inventory_reservations')->where('order_id', $order)->decrement('quantity', 6);
+        DB::table('nro_inventory_items')->where('account_id', $this->account->id)->update(['quantity'=>94,'reserved'=>9]);
+        $admin = User::factory()->create(); $admin->assignRole('admin');
+        app(\App\Services\NroOrderRefund::class)->run($order, $admin, 1000, 'Hoàn một gói còn đủ');
+        $this->assertSame(1, $this->available($id));
+        $this->assertDatabaseHas('item_listings', ['id'=>$id, 'status'=>'active', 'packages_remaining'=>1]);
+        $this->assertDatabaseHas('nro_inventory_items', ['account_id'=>$this->account->id, 'quantity'=>94, 'reserved'=>0]);
+    }
+
+    public function test_refund_does_not_certify_stale_stock(): void
+    {
+        $id = $this->listing('fixed', 1);
+        $order = $this->buy($id);
+        $this->account->update(['last_synced_at'=>null]);
+        $admin = User::factory()->create(); $admin->assignRole('admin');
+        app(\App\Services\NroOrderRefund::class)->run($order, $admin, 1000, 'Chờ dữ liệu');
+        $this->assertSame(0, $this->available($id));
+        $this->snapshot(100);
+        $this->assertSame(1, $this->available($id));
+    }
+
     public function test_seller_deny_wins_and_old_orders_stay_deliverable(): void
     {
         $id=$this->listing();$order=$this->buy($id);$admin=User::factory()->create();$admin->assignRole('admin');$admin->givePermissionTo(['nro-accounts.manage','item-listings.manage']);

@@ -4,10 +4,10 @@ namespace App\Http\Controllers\AppAuto\VersionThree;
 
 use App\Http\Controllers\Controller;
 use App\Models\AccountAutoJob;
-use App\Services\AccountAutoService;
+use App\Services\{AccountAutoImages, AccountAutoService};
 use Illuminate\Http\Request;
 use Illuminate\Database\QueryException;
-use Illuminate\Support\Facades\{DB, Storage};
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -112,41 +112,18 @@ class AccountAutoController extends Controller
         return response()->json(['success' => true, 'data' => $data]);
     }
 
-    public function image(Request $r, int $id, AccountAutoService $service)
+    public function image(Request $r, int $id, AccountAutoImages $images)
     {
         $v = [...$this->credentials($r), ...$r->validate(['index' => 'required|integer|min:0|max:199',
             'sha256' => 'required|string|regex:/^[a-f0-9]{64}$/D', 'name' => 'required|string|max:255',
             'base64' => 'required|string|max:27962028'])];
-        $bytes = base64_decode($v['base64'], true);
-        abort_unless(is_string($bytes) && strlen($bytes) > 0 && strlen($bytes) <= AccountAutoService::MAX_IMAGE_BYTES
-            && hash_equals($v['sha256'], hash('sha256', $bytes)), 422, 'Ảnh sai nội dung hoặc checksum.');
-        $size = @getimagesizefromstring($bytes);
-        abort_unless($size && ($size['mime'] ?? null) === 'image/png' && $size[0] <= 16384 && $size[1] <= 16384
-            && (int) $size[0] * (int) $size[1] <= 40000000, 422, 'Ảnh phải là PNG hợp lệ, tối đa 40 triệu pixel.');
-        $name = basename(str_replace('\\', '/', $v['name']));
-        abort_unless($name === $v['name'] && str_ends_with(strtolower($name), '.png'), 422, 'Tên ảnh không hợp lệ.');
-        $data = DB::transaction(function () use ($id, $service, $v, $bytes, $name) {
-            $job = AccountAutoJob::whereKey($id)->lockForUpdate()->firstOrFail();
-            $service->assertLease($job, $v);
-            $service->phase($job, 'upload');
-            $job->save();
-            $existing = $job->media()->where('collection_name', 'capture-images')
-                ->where('custom_properties->capture_lease_token', $v['leaseToken'])
-                ->where('custom_properties->position', (int) $v['index'])->first();
-            if ($existing) {
-                abort_unless(hash_equals((string) $existing->getCustomProperty('sha256'), $v['sha256'])
-                    && $existing->file_name === $name && $existing->disk === 'nick-staging', 409, 'Vị trí ảnh đã có nội dung khác.');
-                // Recreate an interrupted/missing staging file without allocating a second gallery position.
-                if (!Storage::disk($existing->disk)->exists($existing->getPathRelativeToRoot()))
-                    abort_unless(Storage::disk($existing->disk)->put($existing->getPathRelativeToRoot(), $bytes), 503, 'Chưa khôi phục được ảnh. Hãy gửi lại.');
-                return ['id' => $existing->id];
-            }
-            $media = $job->addMediaFromString($bytes)->usingName($name)->usingFileName($name)
-                ->withCustomProperties(['capture_lease_token' => $v['leaseToken'], 'position' => (int) $v['index'], 'sha256' => $v['sha256']])
-                ->withProperties(['order_column' => (int) $v['index'] + 1])->toMediaCollection('capture-images', 'nick-staging');
-            return ['id' => $media->id];
-        }, 3);
-        return response()->json(['success' => true, 'data' => $data]);
+        return response()->json(['success' => true, 'data' => ['id' => $images->single($id, $v)]]);
+    }
+
+    public function imageBatch(Request $r, int $id, AccountAutoImages $images)
+    {
+        abort_unless(strtolower(trim(explode(';', $r->header('Content-Type', ''))[0])) === 'application/octet-stream', 415);
+        return response()->json(['success' => true, 'data' => ['images' => $images->batch($id, $r->getContent())]]);
     }
 
     public function complete(Request $r, int $id, AccountAutoService $service)

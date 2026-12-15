@@ -11,10 +11,6 @@ export interface ICategory {
     is_public?: boolean;
     status: 'active' | 'inactive' | 'maintenance';
     sort_order: number;
-    auto_capture_type?: 'mid' | 'newborn' | 'items' | 'event_items' | null;
-    auto_server_game_id?: number | null;
-    auto_server_id?: number | null;
-    auto_server_index?: number | null;
     games_count?: number;
     created_at: string;
     updated_at: string;
@@ -32,10 +28,6 @@ export interface ICategoryFormData {
     is_public: boolean;
     status: 'active' | 'inactive' | 'maintenance';
     sort_order: number;
-    auto_capture_type?: 'mid' | 'newborn' | 'items' | 'event_items' | null;
-    auto_server_game_id?: number | null;
-    auto_server_id?: number | null;
-    auto_server_index?: number | null;
 }
 
 export interface ICategoryFilters {

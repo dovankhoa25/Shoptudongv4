@@ -47,10 +47,22 @@ class NroNickAttributeService
         $fields = $category->attributes()->where('attributes.status', 1)
             ->with(['options' => fn ($q) => $q->where('status', 1)])->get()->map(function ($attribute) use ($planet, $server, $costumes, $existing) {
                 $kind = $this->key($attribute->name);
-                $matches = $attribute->options->filter(function ($option) use ($kind, $planet, $server, $costumes) {
+                // A merged world can have both "10 sao" and "8910 sao" in the catalog.
+                // Prefer the public name, falling back to the internal name for older catalogs.
+                $serverKey = null;
+                if ($server && in_array($kind, ['server', 'sever'], true)) {
+                    foreach ([$server->name_view, $server->name] as $label) {
+                        $key = $this->serverKey((string) $label);
+                        if ($key !== '' && $attribute->options->contains(fn ($option) => $this->serverKey($option->option_value) === $key)) {
+                            $serverKey = $key;
+                            break;
+                        }
+                    }
+                }
+                $matches = $attribute->options->filter(function ($option) use ($kind, $planet, $serverKey, $costumes) {
                     return match ($kind) {
                         'hanhtinh' => $planet && $this->key($option->option_value) === $this->key($planet),
-                        'server', 'sever' => $server && in_array($this->serverKey($option->option_value), [$this->serverKey($server->name), $this->serverKey($server->name_view ?? '')], true),
+                        'server', 'sever' => $serverKey !== null && $this->serverKey($option->option_value) === $serverKey,
                         'dangki', 'dangky' => $this->key($option->option_value) === 'ao',
                         'caitrang' => in_array($this->costumeKey($option->option_value), $costumes, true),
                         default => false,

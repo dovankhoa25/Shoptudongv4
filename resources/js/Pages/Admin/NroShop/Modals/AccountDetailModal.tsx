@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import axios from 'axios';
 import { Alert, Button, Card, Collapse, Input, InputNumber, Modal, Select, Space, Table, Tag } from 'antd';
 import NroSnapshotPanel, { NroIcon, type NroSnapshot } from '@/Components/Nro/NroSnapshot';
-import { base, NickSaleSummary, searchText } from '../shared';
-import type { Account, Capabilities, Category, Inventory, Server } from '../types';
+import { base, searchText } from '../shared';
+import type { Account, Capabilities, Inventory, Server } from '../types';
 
 const LOCATION: Record<string, string> = { bag: 'Túi', chest: 'Rương', equipped: 'Đang mặc' };
 
@@ -15,10 +15,8 @@ export default function AccountDetailModal({
     selected,
     setSelected,
     servers,
-    categories,
     caps,
     salePolicy,
-    shopUrl,
     busy,
     canPublish,
     onClose,
@@ -34,10 +32,8 @@ export default function AccountDetailModal({
     selected: Record<number, number>;
     setSelected: (next: Record<number, number> | ((s: Record<number, number>) => Record<number, number>)) => void;
     servers: Server[];
-    categories: Category[];
     caps: Capabilities;
     salePolicy: { enabled: boolean; ids: number[] };
-    shopUrl: string | null;
     busy: boolean;
     canPublish: (a: Account) => boolean;
     onClose: () => void;
@@ -74,7 +70,6 @@ export default function AccountDetailModal({
         );
 
     const inventoryReady = snapshot?.completeness.bag === true && snapshot?.completeness.chest === true;
-    const isWarehouse = account?.usage_type === 'warehouse';
 
     return (
         <Modal
@@ -88,14 +83,7 @@ export default function AccountDetailModal({
             onCancel={onClose}
             footer={null}
         >
-            {account?.usage_type === 'nick' && (
-                <div className="mb-4">
-                    <NickSaleSummary account={account} shopUrl={shopUrl} categories={categories} />
-                </div>
-            )}
-
             {snapshot ? (
-                isWarehouse ? (
                     <Collapse
                         items={[
                             {
@@ -105,14 +93,11 @@ export default function AccountDetailModal({
                             },
                         ]}
                     />
-                ) : (
-                    <NroSnapshotPanel snapshot={snapshot} />
-                )
             ) : (
                 <Alert message="Chưa có dữ liệu game. Bấm Lấy dữ liệu và chờ tool xử lý." />
             )}
 
-            {isWarehouse && account && (
+            {account && (
                 <Card title="Chọn món và số lượng cho gói" className="mt-4">
                     <p className="mb-3 text-sm">
                         Phần trên dùng để xem chỉ số. Tích ô ở bảng dưới để chọn nhiều món, nhập số lượng rồi bấm Tạo gói
@@ -285,14 +270,10 @@ export default function AccountDetailModal({
                 <Button
                     type="primary"
                     className="mt-4"
-                    disabled={isWarehouse && (!inventoryReady || !Object.keys(selected).length)}
+                    disabled={(!inventoryReady || !Object.keys(selected).length)}
                     onClick={() => onPublish(account)}
                 >
-                    {account.usage_type === 'nick'
-                        ? account.nick
-                            ? 'Sửa tin bán'
-                            : 'Đăng bán'
-                        : `Tạo gói ${Object.keys(selected).length} loại đồ`}
+                    {`Tạo gói ${Object.keys(selected).length} loại đồ`}
                 </Button>
             )}
         </Modal>

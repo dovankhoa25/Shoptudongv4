@@ -49,21 +49,20 @@ Spatie\Permission\Models\Role::findOrCreate('ctv', 'web');
 $owner->assignRole('ctv')->givePermissionTo('nicks.create');
 $server = App\Models\Server::create(['name' => $serverIndex.' sao', 'status' => true]);
 $loginId = (int) Illuminate\Support\Facades\DB::table('server_game_login')->max('id') + 1;
-Illuminate\Support\Facades\DB::table('server_game_login')->insert(['id' => $loginId, 'name' => 'Fixture game server', 'ip' => $host, 'port' => (string) $port]);
+Illuminate\Support\Facades\DB::table('server_game_login')->insert(['id' => $loginId, 'name' => 'Fixture game server', 'ip' => $host, 'port' => (string) $port, 'server_id' => $server->id]);
 $game = App\Models\GameType::create(['name' => 'Account auto fixture']);
 $categories = []; $jobs = [];
 $service = app(App\Services\AccountAutoService::class);
 foreach ($entries as $entry) {
     $profile = $entry['profile'] ?? 'newborn';
     if (!isset($categories[$profile])) {
-        $category = App\Models\Category::create(['game_type_id' => $game->id, 'name' => 'Native capture fixture '.$profile, 'template' => 'default',
-            'status' => 'active', 'is_public' => true, 'auto_capture_type' => $profile, 'auto_server_game_id' => $loginId,
-            'auto_server_id' => $server->id, 'auto_server_index' => $serverIndex]);
+        $category = App\Models\Category::forceCreate(['id' => array_search($profile, App\Services\AccountAutoService::TYPES, true), 'game_type_id' => $game->id, 'name' => 'Native capture fixture '.$profile, 'template' => 'default',
+            'status' => 'active', 'is_public' => true]);
         $owner->categories()->attach($category->id, ['can_post' => true]);
         $categories[$profile] = $category;
     }
     $job = $service->create($owner, ['request_id' => (string) Illuminate\Support\Str::uuid(),
-        'account_name' => $entry['username'], 'account_password' => $entry['password'], 'category_id' => $categories[$profile]->id,
+        'account_name' => $entry['username'], 'account_password' => $entry['password'], 'category_id' => $categories[$profile]->id, 'server_game_id' => $loginId,
         'price' => $entry['price'] ?? 100000, 'description' => '', 'future_chest' => (bool) ($entry['futureChest'] ?? false)]);
     $jobs[] = ['id' => $job->id, 'categoryId' => $job->category_id, 'captureType' => $profile];
 }

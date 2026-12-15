@@ -247,10 +247,12 @@ class PublicIngressRateLimitTest extends TestCase
         $this->getJson('/admin/unknown-ingress')->assertNotFound();
         $this->getJson('/admin/another-unknown')->assertTooManyRequests();
 
-        // An exhausted new admin budget must not reject these routes. Guests
-        // still fail the existing authentication checks instead of gaining access.
-        $this->postJson('/admin/games/accounts/media-uploads')->assertUnauthorized();
-        $this->postJson('/admin/games/accounts/media-publications')->assertUnauthorized();
+        // The old upload/publication routes are gone. Nick creation and automatic
+        // publication must still reach authentication when the ingress budget is exhausted.
+        $this->postJson('/admin/games/accounts/media-uploads')->assertStatus(405);
+        $this->postJson('/admin/games/accounts/media-publications')->assertStatus(405);
+        $this->postJson('/admin/games/accounts/auto')->assertUnauthorized();
+        $this->getJson('/admin/games/accounts/auto/config')->assertUnauthorized();
         $this->postJson('/admin/games/accounts')->assertUnauthorized();
         $this->putJson('/admin/games/accounts/123')->assertUnauthorized();
         $this->getJson('/admin/games/accounts/create')->assertUnauthorized();

@@ -14,7 +14,7 @@ class NroWorkerController extends Controller
 {
     public function accounts()
     {
-        return response()->json(['data' => NroAccount::whereNotNull('usage_type')->where('status', 'active')->orderBy('id')->limit(500)
+        return response()->json(['data' => NroAccount::where('usage_type', 'warehouse')->where('status', 'active')->orderBy('id')->limit(500)
             ->get(['id','account_name','character_name','usage_type','server_id','last_synced_at','snapshot_failures','publish_error'])])->header('Cache-Control', 'no-store');
     }
     public function claim(Request $r, NroShopService $shop)
@@ -40,6 +40,11 @@ class NroWorkerController extends Controller
                 $account = NroAccount::whereKey($candidate->account_id)->lockForUpdate()->first();
                 $job = DB::table('nro_worker_jobs')->where('id', $candidate->id)->lockForUpdate()->first();
                 if (!$job || $job->status !== 'queued') continue;
+                if ($account?->usage_type === 'nick') {
+                    DB::table('nro_worker_jobs')->where('id', $job->id)->update(['status' => 'failed',
+                        'result_json' => json_encode(['message' => 'Đăng nick đã chuyển sang Đăng acc tự động.']), 'updated_at' => now()]);
+                    continue;
+                }
                 if ($job->order_id && \App\Services\NroOrderFlow::terminal((string)DB::table('item_orders')->where('id',$job->order_id)->value('status'))) {
                     \App\Services\NroOrderFlow::closeExecution($job->order_id,(string)DB::table('item_orders')->where('id',$job->order_id)->value('status'));
                     continue;
@@ -55,7 +60,6 @@ class NroWorkerController extends Controller
                 if ($blockedReason) {
                     if (!app(\App\Services\NroReceivingService::class)->retryInterrupted($job, $blockedReason)) {
                         DB::table('nro_worker_jobs')->where('id', $job->id)->update(['status' => 'failed', 'result_json' => json_encode(['message' => $blockedReason]), 'updated_at' => now()]);
-                        if ($account?->auto_publish) $account->update(['publish_status' => $account->publish_status === 'login_blocked' ? 'login_blocked' : 'scan_failed', 'publish_error' => $blockedReason]);
                     }
                     continue;
                 }
@@ -362,10 +366,6 @@ class NroWorkerController extends Controller
             $status = $success ? 'completed' : ($expired ? 'expired' : ($job->order_id ? 'review' : 'failed'));
             app(\App\Services\NroReceivingService::class)->finish($job, $status);
             DB::table('nro_worker_jobs')->where('id', $id)->update(['status' => $status, 'result_json' => json_encode(['message' => $r->input('message'), 'snapshotId' => $snapshot?->id]), 'updated_at' => now()]);
-            if ($job->type === 'snapshot' && $account->auto_publish) {
-                if ($success) app(\App\Services\NroAutoPublishService::class)->publish($account->id);
-                // Failure status and the retry limit are maintained by NroSnapshotRetries.
-            }
             if ($permanentSenderLoginFailure) $account->update([
                 'publish_status' => 'login_blocked',
                 'publish_error' => $r->input('message') ?: 'Acc bị chặn đăng nhập. Hãy sửa mật khẩu trước khi chạy lại.',

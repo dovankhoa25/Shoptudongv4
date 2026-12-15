@@ -83,7 +83,15 @@ export default function ListingsTab({
                     },
                     { title: 'Giá gói', dataIndex: 'price', width: 120, render: money },
                     { title: 'Giá nhập / gói', dataIndex: 'costPrice', width: 120, render: v => v == null ? <span className="text-xs text-slate-500">Chưa nhập</span> : money(v) },
-                    { title: 'Tồn kho / khả dụng', width: 200, render: (_, l: Listing) => <ListingAvailability listing={l} /> },
+                    { title: 'Tồn kho / khả dụng', width: 200, render: (_, l: Listing) => <>
+                        <ListingAvailability listing={l} />
+                        {l.needsSync && l.status === 'active' && caps.manageAccounts && (
+                            <Button size="small" className="mt-1" disabled={busy}
+                                onClick={() => run(() => axios.post(`${base}/accounts/${l.accountId}/scan`), 'Đã xếp hàng lấy lại tồn kho')}>
+                                Lấy lại tồn kho
+                            </Button>
+                        )}
+                    </> },
                     {
                         title: 'Trạng thái',
                         width: 120,
