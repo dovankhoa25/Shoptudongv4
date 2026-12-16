@@ -12,6 +12,9 @@ class NickListingService
 {
     public function create(array $attributes): Nick
     {
+        if (!($attributes['requires_handover'] ?? false)) {
+            NickPasswordCodes::rejectShared($attributes['user_id'], $attributes['account_password']);
+        }
         $attributes['account_password'] = AccountEncrypt::encrypt($attributes['account_password']);
 
         return Nick::create($attributes);

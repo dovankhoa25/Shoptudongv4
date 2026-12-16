@@ -193,6 +193,403 @@ class AccountAutoTest extends TestCase
                 'captureType' => 'mid', 'taskId' => 24, 'equipped' => [], 'bag' => [], 'chest' => [], 'discipleEquipped' => [], 'futureChest' => []]];
     }
 
+    private function enableCodes(): void
+    {
+        Role::findByName('ctv', 'web')->givePermissionTo('nicks.password-codes');
+        $this->seller->unsetRelation('roles');
+        $this->putJson($this->web.'/password-codes', ['code' => 'null1', 'account_password' => ' private fixture '])
+            ->assertOk()->assertJsonPath('password_codes', ['null1'])->assertDontSee('private fixture');
+    }
+
+    public function test_alias_setting_is_resolved_privately_without_retyping_its_password(): void
+    {
+        $this->enableCodes();
+        $this->getJson($this->web.'/config')->assertOk()->assertJsonPath('data.password_codes_ready', ['null1'])
+            ->assertDontSee('private fixture');
+        $job = $this->enqueue(['account_password' => 'null1']);
+        $this->assertSame(' private fixture ', $job->account_password);
+        $this->assertSame('null1', $job->password_code);
+        DB::table('nick_password_codes')->where('user_id', $this->seller->id)->update(['secret' => null]);
+        $this->postJson($this->web, $this->payload(['account_name' => 'different', 'account_password' => 'null1']))
+            ->assertUnprocessable()->assertJsonValidationErrors('account_password');
+        $this->getJson($this->web.'/config')->assertOk()->assertJsonPath('data.password_codes_ready', []);
+    }
+
+    public function test_codes_are_role_scoped_and_require_an_exact_secret_and_mid_category(): void
+    {
+        $this->seller->givePermissionTo('nicks.password-codes');
+        $this->putJson($this->web.'/password-codes', ['code' => 'null1', 'account_password' => 'fixture'])->assertForbidden();
+        $this->postJson($this->web, $this->payload(['account_password' => 'null1']))->assertForbidden();
+        $this->enableCodes();
+        $this->getJson($this->web.'/config')->assertJsonPath('data.can_use_password_codes', true)
+            ->assertJsonPath('data.password_codes', ['null1'])->assertDontSee('private fixture');
+        $this->assertNotSame(' private fixture ', DB::table('nick_password_codes')->value('password_hash'));
+        $this->putJson($this->web.'/password-codes', ['code' => 'null6', 'account_password' => 'fixture'])->assertUnprocessable();
+        $this->postJson($this->web, $this->payload(['account_password' => 'null2']))->assertUnprocessable();
+        $this->postJson($this->web, $this->payload(['account_password' => 'null1', 'capture_password' => 'private fixture']))
+            ->assertUnprocessable()->assertDontSee('private fixture');
+        $this->postJson($this->web, $this->payload(['account_password' => ' private fixture ']))->assertUnprocessable();
+        $other = User::factory()->create();
+        $other->assignRole('ctv')->givePermissionTo('nicks.create');
+        $other->categories()->attach(1, ['can_post' => true]);
+        $this->actingAs($other)->getJson($this->web.'/config')->assertJsonPath('data.password_codes', []);
+        $this->postJson($this->web, $this->payload(['account_password' => 'null1', 'capture_password' => ' private fixture ']))
+            ->assertUnprocessable();
+        $this->putJson($this->web.'/password-codes', ['code' => 'null1', 'account_password' => 'other'])->assertOk();
+        $this->assertDatabaseCount('nick_password_codes', 2);
+        $this->actingAs($this->seller);
+        $job = $this->enqueue(['account_password' => 'null1', 'capture_password' => ' private fixture ']);
+        Category::forceCreate(['id' => 2, 'game_type_id' => $this->category->game_type_id, 'name' => 'Baby',
+            'template' => 'default', 'status' => 'active', 'is_public' => true]);
+        $this->seller->categories()->attach(2, ['can_post' => true]);
+        $this->patchJson($this->web.'/'.$job->id, ['category_id' => 2])->assertUnprocessable();
+        Role::findByName('ctv', 'web')->revokePermissionTo('nicks.password-codes');
+        $this->assertNull($this->claim());
+        $this->assertSame('rejected', $job->fresh()->status);
+    }
+
+    private function codedSale(bool $flagged = true): array
+    {
+        $this->enableCodes();
+        $payload = $this->payload(['account_password' => 'null1', 'capture_password' => ' private fixture ']);
+        $jobId = $this->postJson($this->web, $payload)->assertCreated()->assertDontSee('private fixture')->json('data.id');
+        $claim = $this->claim();
+        $data = $this->success($claim, [$this->upload($claim)]);
+        if ($flagged) {
+            $data['snapshot']['chest'][] = ['templateId' => 555, 'itemType' => 0, 'name' => 'Thần Linh',
+                'options' => [['id' => 107, 'param' => 3]]];
+        }
+        $nickId = $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', $data)->assertOk()->json('data.nickId');
+        $this->postJson($this->web, $payload)->assertCreated()->assertJsonPath('data.id', $jobId);
+        $this->assertNotSame(' private fixture ', AccountAutoJob::findOrFail($jobId)->account_password);
+        $this->assertSame('', \App\Helpers\AccountEncrypt::decrypt(DB::table('nicks')->find($nickId)->account_password));
+        $buyer = User::factory()->create(['balance' => 300000]);
+        \Laravel\Passport\Passport::actingAs($buyer, ['*']);
+        $response = $this->postJson('/api/purchase', ['productId' => $nickId])->assertOk()
+            ->assertJsonPath('nick.password', null)->assertJsonPath('nick.handover_status', 'preparing')
+            ->assertDontSee('private fixture')->assertDontSee('null1');
+        $orderId = $response->json('nick.order_id');
+        // These fixtures exercise the retained manual review and warehouse-receipt path.
+        \App\Models\NickOrder::whereKey($orderId)->update(['auto_handover_phase' => null]);
+        $this->postJson('/api/purchase', ['productId' => $nickId])->assertOk()->assertJsonPath('nick.order_id', $orderId)
+            ->assertJsonPath('nick.password', null);
+        $this->assertEquals(200000, $buyer->fresh()->balance);
+        $this->getJson('/api/profile/orders')->assertOk()->assertJsonPath('data.0.nick.account_password', null)
+            ->assertJsonPath('data.0.handover_status', 'preparing');
+        $admin = User::factory()->create();
+        Role::findOrCreate('admin', 'web');
+        Permission::findOrCreate('nicks.refund', 'web');
+        $admin->assignRole('admin')->givePermissionTo(['nicks.manage', 'nicks.refund']);
+        return [\App\Models\NickOrder::findOrFail($orderId), $admin, $buyer];
+    }
+
+    private function inventoryFiles(array $changes = [], array $meta = []): array
+    {
+        $id = (string) Str::uuid();
+        $time = now()->subSecond()->utc()->format('Y-m-d\TH:i:s.u').'0+00:00';
+        $manifest = ['captureId' => $id, 'captureType' => 'mid', 'status' => 'complete', 'listingReady' => true,
+            'snapshot' => 'snapshot.json', 'imageSource' => 'native_game_framebuffer', 'characterId' => 99,
+            'character' => 'fixtureChar', 'server' => 'SV2 fixture', 'startedAt' => $time,
+            'updatedAt' => now()->toISOString(), 'warnings' => [], 'error' => null, ...$meta];
+        $snapshot = ['captureId' => $id, 'captureType' => 'mid', 'name' => 'fixtureChar', 'id' => 99,
+            'server' => 'SV2 fixture', 'inventoryPartial' => false, 'bag' => [], 'equipped' => [], 'chest' => [],
+            'inventoryReadAt' => array_fill_keys(['bag', 'equipped', 'chest'], $time), ...$changes];
+        return [
+            'manifest' => UploadedFile::fake()->createWithContent('manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR)),
+            'snapshot' => UploadedFile::fake()->createWithContent('snapshot.json', json_encode($snapshot, JSON_THROW_ON_ERROR)),
+        ];
+    }
+
+    public function test_post_sale_files_can_clear_an_old_flagged_listing_without_redistributing_the_shared_secret(): void
+    {
+        [$order, $admin, $buyer] = $this->codedSale();
+        $this->assertNull($order->inventory_review);
+        $this->assertNull($order->recheck_at);
+        $this->travel(5)->seconds();
+        $url = '/admin/nick-orders/'.$order->id.'/handover/inventory';
+        $this->seller->givePermissionTo('nicks.manage');
+        $this->actingAs($this->seller, 'web')->postJson($url, $this->inventoryFiles())->assertForbidden();
+        $this->actingAs($admin, 'web');
+        $this->postJson($url, $this->inventoryFiles(['bag' => [
+            ['templateId' => 650, 'options' => [['id' => 107, 'param' => 7]]],
+            ['templateId' => 1048, 'options' => [['id' => 102, 'param' => 5]]],
+        ], 'equipped' => [['templateId' => 555, 'options' => [['id' => 107, 'param' => 2]]]]]))
+            ->assertOk()->assertJsonPath('success', true)->assertDontSee('private fixture')->assertDontSee('fixtureChar');
+        $this->assertSame('clear', $order->fresh()->inventory_review);
+        $this->assertSame($admin->id, $order->fresh()->reviewed_by);
+        $this->assertNull($order->fresh()->handover_password);
+        $this->postJson($url, $this->inventoryFiles())->assertConflict();
+        $this->assertDatabaseCount('account_auto_jobs', 1);
+        $this->assertDatabaseCount('nicks', 1);
+        \Laravel\Passport\Passport::actingAs($buyer, ['*']);
+        $this->getJson('/api/profile/orders')->assertOk()->assertJsonPath('data.0.nick.account_password', null);
+    }
+
+    public function test_files_with_stale_reads_or_wrong_character_server_or_incomplete_data_do_not_clear_an_order(): void
+    {
+        [$order, $admin] = $this->codedSale(false);
+        $this->travel(8)->seconds();
+        $this->actingAs($admin, 'web');
+        $url = '/admin/nick-orders/'.$order->id.'/handover/inventory';
+        $times = array_fill_keys(['bag', 'equipped', 'chest'], now()->subSecond()->toISOString());
+        foreach ([
+            [['captureId' => (string) Str::uuid()]], [['id' => 98]], [['name' => 'other']],
+            [['server' => 'SV1'], ['server' => 'SV1']], [[], ['status' => 'capturing']],
+            [[], ['startedAt' => $order->created_at->toISOString()]],
+            [['inventoryReadAt' => [...$times, 'chest' => $order->created_at->toISOString()]]],
+            [['inventoryReadAt' => [...$times, 'equipped' => null]]],
+            [['inventoryReadAt' => [...$times, 'bag' => 'now']]],
+            [['inventoryReadAt' => [...$times, 'bag' => now()->addMinute()->toISOString()]]],
+            [['inventoryPartial' => true]], [['chest' => null]], [['equipped' => (object) []]],
+            [['bag' => [['templateId' => 555]]]], [['bag' => [['templateId' => 555, 'options' => (object) []]]]],
+            [['chest' => [['templateId' => 555, 'options' => [['id' => 107, 'param' => 50]]]]]],
+        ] as $params) {
+            $this->postJson($url, $this->inventoryFiles(...$params))->assertUnprocessable();
+        }
+        $this->postJson($url, [...$this->inventoryFiles(),
+            'snapshot' => UploadedFile::fake()->createWithContent('snapshot.json', '{')])->assertUnprocessable();
+        $this->postJson($url, [...$this->inventoryFiles(),
+            'manifest' => UploadedFile::fake()->create('manifest.json', 2049)])->assertUnprocessable();
+        $this->assertNull($order->fresh()->inventory_review);
+        $this->assertNull($order->fresh()->recheck_at);
+        $this->assertNull($order->fresh()->handover_password);
+    }
+
+    public function test_files_trigger_one_hold_from_first_fresh_observation_and_require_a_second_read_after_it(): void
+    {
+        [$order, $admin] = $this->codedSale(false);
+        $this->travel(6)->minutes();
+        $this->actingAs($admin, 'web');
+        $url = '/admin/nick-orders/'.$order->id.'/handover';
+        $gear = ['chest' => [['templateId' => 555, 'options' => [['id' => 107, 'param' => 3]]]]];
+        $this->postJson($url.'/inventory', $this->inventoryFiles($gear))->assertOk();
+        $this->assertSame('flagged', $order->fresh()->inventory_review);
+        $this->assertEquals(now()->addMinutes(15)->timestamp, $order->fresh()->recheck_at->timestamp);
+        $this->travel(14)->minutes();
+        $early = $this->inventoryFiles();
+        $this->postJson($url.'/inventory', $this->inventoryFiles())->assertConflict();
+        $this->travel(2)->minutes();
+        $this->postJson($url.'/inventory', $early)->assertUnprocessable();
+        $this->postJson($url.'/inventory', $this->inventoryFiles($gear))->assertOk();
+        $this->assertSame('still_flagged', $order->fresh()->inventory_review);
+        $this->assertSame('waiting_admin', $order->fresh()->handover_status);
+        $this->assertNull($order->fresh()->handover_password);
+        $this->travel(5)->seconds();
+        $this->postJson($url.'/inventory', $this->inventoryFiles())->assertOk();
+        $this->assertSame('clear', $order->fresh()->inventory_review);
+        $this->assertSame('preparing', $order->fresh()->handover_status);
+    }
+
+    public function test_files_cannot_release_a_sale_after_newer_warehouse_gear_appears(): void
+    {
+        [$order, $admin] = $this->codedSale(false);
+        $this->travel(5)->seconds();
+        $url = '/admin/nick-orders/'.$order->id.'/handover';
+        $this->actingAs($admin, 'web')->postJson($url.'/inventory', $this->inventoryFiles())->assertOk();
+        $job = AccountAutoJob::where('nick_id', $order->nick_id)->firstOrFail();
+        $account = \App\Models\NroAccount::create(['user_id' => $this->seller->id, 'account_name' => $job->account_name,
+            'server_game_id' => $job->server_game_id, 'status' => 'active']);
+        $snapshot = \App\Models\NroAccountSnapshot::create(['account_id' => $account->id, 'captured_at' => now(),
+            'catalog_version' => 'fixture', 'summary_json' => [], 'completeness_json' => ['bag' => true, 'chest' => true, 'equipped' => true],
+            'data_json' => ['character' => ['id' => 99], 'equipped' => [
+                ['templateId' => 555, 'options' => [['optionId' => 107, 'param' => 3]]],
+            ], 'bag' => [], 'chest' => []]]);
+        $account->update(['latest_snapshot_id' => $snapshot->id]);
+        $this->postJson($url.'/complete', ['confirmed' => true, 'account_password' => 'fresh',
+            'account_password_confirmation' => 'fresh'])->assertConflict();
+        $this->assertSame('flagged', $order->fresh()->inventory_review);
+        $this->assertNull($order->fresh()->handover_password);
+    }
+
+    public function test_new_warehouse_data_can_revoke_clear_even_if_the_notification_is_lost(): void
+    {
+        [$order, $admin] = $this->codedSale();
+        $job = AccountAutoJob::where('nick_id', $order->nick_id)->firstOrFail();
+        $account = \App\Models\NroAccount::create(['user_id' => $this->seller->id, 'account_name' => $job->account_name,
+            'server_game_id' => $job->server_game_id, 'status' => 'active']);
+        $observe = function (array $bag = [], bool $full = true) use ($account) {
+            $snapshot = \App\Models\NroAccountSnapshot::create(['account_id' => $account->id, 'captured_at' => now(),
+                'catalog_version' => 'fixture', 'summary_json' => [], 'completeness_json' => ['bag' => true, 'chest' => $full, 'equipped' => true],
+                'data_json' => ['character' => ['id' => 99], 'equipped' => [], 'bag' => $bag, 'chest' => []]]);
+            $account->update(['latest_snapshot_id' => $snapshot->id]);
+        };
+        $refresh = fn () => \App\Services\NickHandover::inventoryReceived($account->user_id, $account->account_name, $account->server_game_id);
+        $this->travel(10)->seconds();
+        $observe();
+        $refresh();
+        $this->assertSame('clear', $order->fresh()->inventory_review);
+        $this->travel(5)->seconds();
+        $observe([], false);
+        $refresh();
+        $this->assertSame('unknown', $order->fresh()->inventory_review);
+        $this->travel(5)->seconds();
+        $observe();
+        $refresh();
+        $this->assertSame('clear', $order->fresh()->inventory_review);
+        $this->travel(5)->seconds();
+        $observe([['templateId' => 0, 'options' => [['optionId' => 102, 'param' => 3]]]]);
+        $url = '/admin/nick-orders/'.$order->id.'/handover/complete';
+        $this->actingAs($admin, 'web')->postJson($url, ['confirmed' => true, 'account_password' => 'fresh',
+            'account_password_confirmation' => 'fresh'])->assertConflict();
+        $this->assertSame('flagged', $order->fresh()->inventory_review);
+        $this->assertNull($order->fresh()->handover_password);
+        $this->travel(14)->minutes();
+        $observe();
+        $refresh();
+        $this->assertSame('flagged', $order->fresh()->inventory_review);
+        $this->travel(2)->minutes();
+        \App\Services\NickHandover::refreshDue();
+        $this->assertSame('unknown', $order->fresh()->inventory_review);
+        $observe();
+        $refresh();
+        $this->assertSame('clear', $order->fresh()->inventory_review);
+        $this->postJson($url, ['confirmed' => true, 'account_password' => 'fresh',
+            'account_password_confirmation' => 'fresh'])->assertOk();
+        $this->assertSame('ready', $order->fresh()->handover_status);
+        $this->postJson($url, ['confirmed' => true, 'account_password' => 'fresh',
+            'account_password_confirmation' => 'fresh'])->assertConflict();
+    }
+
+    public function test_handover_wait_and_delivery_are_separate_from_the_purchase_and_replays(): void
+    {
+        [$order, $admin, $buyer] = $this->codedSale();
+        $this->assertNull($order->inventory_review);
+        $this->getJson('/api/profile/orders?status=pending')->assertOk()->assertJsonPath('data.0.id', $order->id);
+        $this->getJson('/api/profile/orders?status=completed')->assertOk()->assertJsonCount(0, 'data');
+        $base = '/admin/nick-orders/'.$order->id.'/handover';
+        $this->seller->givePermissionTo('nicks.manage');
+        $this->actingAs($this->seller, 'web')->postJson($base.'/review', ['review' => 'clear'])->assertForbidden();
+        $this->actingAs($admin, 'web')->get('/admin/games/accounts/history')
+            ->assertOk()->assertInertia(fn ($page) => $page->where('orders.data.0.check_status', 'captured')
+                ->where('orders.data.0.can_manage_handover', true)->where('orders.data.0.nick.account_password', null));
+        $this->postJson($base.'/review', ['review' => 'flagged'])->assertOk();
+        $this->assertSame('flagged', $order->fresh()->inventory_review);
+        $deliver = fn ($password) => $this->postJson($base.'/complete', ['confirmed' => true,
+            'account_password' => $password, 'account_password_confirmation' => $password]);
+        $this->travel(14)->minutes();
+        $this->postJson($base.'/review', ['review' => 'clear'])->assertConflict();
+        $deliver('fresh')->assertConflict();
+        $this->travel(1)->minutes();
+        $this->postJson($base.'/review', ['review' => 'flagged'])->assertOk();
+        $this->assertSame('waiting_admin', $order->fresh()->handover_status);
+        $deliver('fresh')->assertConflict();
+        $this->postJson($base.'/review', ['review' => 'clear'])->assertOk();
+        $deliver('null5')->assertUnprocessable();
+        $this->actingAs($this->seller, 'web')->putJson($this->web.'/password-codes',
+            ['code' => 'null1', 'account_password' => 'replaced'])->assertOk();
+        $this->actingAs($admin, 'web');
+        $deliver(' private fixture ')->assertUnprocessable();
+        $deliver('replaced')->assertUnprocessable();
+        $deliver(' fresh ')->assertOk()->assertDontSee('fresh');
+        $deliver('another')->assertConflict();
+        $this->assertArrayNotHasKey('handover_password', $order->fresh()->toArray());
+        $this->assertNotSame(' fresh ', DB::table('nick_orders')->find($order->id)->handover_password);
+        \Laravel\Passport\Passport::actingAs($buyer, ['*']);
+        $this->getJson('/api/profile/orders')->assertOk()->assertJsonPath('data.0.nick.account_password', ' fresh ')
+            ->assertJsonPath('data.0.handover_status', 'ready');
+        $this->getJson('/api/profile/orders?status=pending')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/profile/orders?status=completed')->assertOk()->assertJsonPath('data.0.id', $order->id);
+        $this->postJson('/api/purchase', ['productId' => $order->nick_id])->assertOk()->assertJsonPath('nick.password', ' fresh ');
+        $this->assertEquals(200000, $buyer->fresh()->balance);
+    }
+
+    public function test_missing_new_inventory_escalates_and_refund_stops_handover(): void
+    {
+        [$order, $admin, $buyer] = $this->codedSale();
+        $this->travel(16)->minutes();
+        \App\Services\NickHandover::refreshDue();
+        $this->assertSame('waiting_admin', $order->fresh()->handover_status);
+        $this->assertSame('unknown', $order->fresh()->inventory_review);
+        $this->actingAs($admin, 'web')->put('/admin/nick-orders/'.$order->id.'/refund', ['status' => 'refunded'])->assertRedirect();
+        $this->assertSame('refunded', $order->fresh()->status);
+        $this->postJson('/admin/nick-orders/'.$order->id.'/handover/review', ['review' => 'clear'])->assertConflict();
+        $this->postJson('/admin/nick-orders/'.$order->id.'/handover/inventory', $this->inventoryFiles())->assertConflict();
+        \Laravel\Passport\Passport::actingAs($buyer, ['*']);
+        $this->getJson('/api/profile/orders')->assertOk()->assertJsonPath('data.0.nick.account_password', null);
+    }
+
+    public function test_new_complete_matching_warehouse_snapshot_can_clear_hold_without_releasing_a_password(): void
+    {
+        [$order] = $this->codedSale();
+        $this->travel(16)->minutes();
+        $job = AccountAutoJob::where('nick_id', $order->nick_id)->firstOrFail();
+        $account = \App\Models\NroAccount::create(['user_id' => $this->seller->id, 'account_name' => $job->account_name,
+            'server_game_id' => $job->server_game_id, 'status' => 'active']);
+        $snapshot = \App\Models\NroAccountSnapshot::create(['account_id' => $account->id, 'captured_at' => now(),
+            'catalog_version' => 'fixture', 'summary_json' => [], 'completeness_json' => ['bag' => true, 'chest' => true, 'equipped' => true],
+            'data_json' => ['character' => ['id' => 99], 'equipped' => [], 'bag' => [], 'chest' => []]]);
+        $account->update(['latest_snapshot_id' => $snapshot->id]);
+        \App\Services\NickHandover::refreshDue();
+        $this->assertSame('clear', $order->fresh()->inventory_review);
+        $this->assertNull($order->fresh()->handover_password);
+    }
+
+    public function test_late_inventory_is_only_used_for_matching_character_and_cannot_override_admin_or_refund(): void
+    {
+        [$order, $admin] = $this->codedSale();
+        $job = AccountAutoJob::where('nick_id', $order->nick_id)->firstOrFail();
+        $this->actingAs($this->seller, 'web')->postJson($this->web, $this->payload())
+            ->assertUnprocessable()->assertJsonValidationErrors('account_name');
+        $this->travelTo($order->created_at);
+        $account = \App\Models\NroAccount::create(['user_id' => $this->seller->id, 'account_name' => $job->account_name,
+            'server_game_id' => $job->server_game_id, 'status' => 'active']);
+        $snapshot = \App\Models\NroAccountSnapshot::create(['account_id' => $account->id, 'captured_at' => now(),
+            'catalog_version' => 'fixture', 'summary_json' => [], 'completeness_json' => ['bag' => true, 'chest' => true, 'equipped' => true],
+            'data_json' => ['character' => ['id' => 99], 'equipped' => [], 'bag' => [], 'chest' => []]]);
+        $account->update(['latest_snapshot_id' => $snapshot->id]);
+        $this->travel(16)->minutes();
+        \App\Services\NickHandover::refreshDue();
+        $this->assertSame('unknown', $order->fresh()->inventory_review);
+        $refresh = fn () => \App\Services\NickHandover::inventoryReceived($account->user_id, $account->account_name, $account->server_game_id);
+        $data = $snapshot->data_json;
+        $snapshot->forceFill(['created_at' => now(), 'captured_at' => now(), 'data_json' => [...$data, 'character' => ['id' => 25]]])->save();
+        $refresh();
+        $this->assertSame('unknown', $order->fresh()->inventory_review);
+        $snapshot->update(['data_json' => $data, 'completeness_json' => ['chest' => false, 'bag' => true, 'equipped' => true]]);
+        $refresh();
+        $this->assertSame('waiting_admin', $order->fresh()->handover_status);
+        $snapshot->update(['completeness_json' => ['chest' => true, 'bag' => true, 'equipped' => true]]);
+        $refresh();
+        $this->assertSame('clear', $order->fresh()->inventory_review);
+        $this->actingAs($admin, 'web')->postJson('/admin/nick-orders/'.$order->id.'/handover/review',
+            ['review' => 'failed'])->assertOk();
+        $refresh();
+        $this->assertSame('failed', $order->fresh()->inventory_review);
+        $this->get('/admin/games/accounts/history?handover_status=waiting_admin')
+            ->assertOk()->assertInertia(fn ($page) => $page->has('orders.data', 1)->where('stats.total_orders', 1));
+        $this->get('/admin/games/accounts/history?handover_status=ready')
+            ->assertOk()->assertInertia(fn ($page) => $page->has('orders.data', 0)->where('stats.total_orders', 0));
+        $this->postJson('/admin/nicks/bulk-update', ['nick_ids' => [$order->nick_id], 'new_status' => 'not_sold', 'limit' => 1])
+            ->assertNotFound();
+        $this->assertSame('sold', DB::table('nicks')->find($order->nick_id)->status);
+    }
+
+    public function test_clean_capture_has_no_timer_and_admin_can_complete_after_confirming_current_stock(): void
+    {
+        [$order, $admin] = $this->codedSale(false);
+        $this->assertNull($order->recheck_at);
+        $base = '/admin/nick-orders/'.$order->id.'/handover';
+        $this->actingAs($admin, 'web')->postJson($base.'/review', ['review' => 'clear'])->assertOk();
+        $this->postJson($base.'/complete', ['confirmed' => true, 'account_password' => 'new fixture',
+            'account_password_confirmation' => 'new fixture'])->assertOk();
+        $this->assertSame('ready', $order->fresh()->handover_status);
+    }
+
+    public function test_ordinary_gear_and_divine_gear_count_but_destroyer_and_angel_gear_are_excluded(): void
+    {
+        foreach (['bag', 'equipped', 'chest'] as $section) {
+            foreach ([0 => 'flagged', 555 => 'flagged', 567 => 'flagged', 650 => 'clear', 662 => 'clear',
+                1048 => 'clear', 1062 => 'clear', 14 => 'clear'] as $id => $expected) {
+                $data = ['bag' => [], 'equipped' => [], 'chest' => []];
+                $data[$section][] = ['templateId' => $id, 'options' => [['id' => 102, 'param' => 3], ['id' => 107, 'param' => 2]]];
+                $this->assertSame($expected, \App\Services\NickHandoverInventory::inspect($data), "templateId=$id");
+                $data[$section][0]['options'] = [['optionId' => 107, 'param' => 2]];
+                $this->assertSame('clear', \App\Services\NickHandoverInventory::inspect($data));
+            }
+        }
+        $this->assertSame('unknown', \App\Services\NickHandoverInventory::inspect(['bag' => [], 'equipped' => []]));
+    }
+
     public function test_selected_login_controls_endpoint_and_display_server_without_category_defaults(): void
     {
         $displayId = (int) $this->category->auto_server_id;
@@ -445,6 +842,83 @@ class AccountAutoTest extends TestCase
         $this->getJson($this->web)->assertOk()->assertJsonCount(2, 'data.data');
     }
 
+    public function test_tracking_groups_are_exclusive_and_summary_covers_all_pages(): void
+    {
+        $first = $this->enqueue();
+        $fixture = $first->getAttributes();
+        unset($fixture['id'], $fixture['active_key']);
+        $add = function (string $name, string $status, ?string $error = null) use ($fixture) {
+            return DB::table('account_auto_jobs')->insertGetId(array_replace($fixture, [
+                'request_id' => (string) Str::uuid(), 'account_name' => $name, 'status' => $status, 'error_code' => $error,
+            ]));
+        };
+        for ($n = 1; $n <= 25; $n++) {
+            $add('queue-'.$n, 'queued');
+        }
+        $add('upload', 'processing');
+        $badId = $add('bad-password', 'rejected', 'invalid_credentials');
+        $missingId = $add('no-character', 'rejected', 'no_character');
+        $retryIds = [
+            $add('no-network', 'waiting_retry', 'network_exhausted'),
+            $add('check-access', 'rejected', 'permission_revoked'),
+            $add('no-code', 'failed'),
+        ];
+        $add('done', 'published');
+        $add('cancel', 'cancelled');
+        $expected = ['all' => 34, 'unpublished' => 32, 'active' => 27, 'credentials' => 1, 'no_character' => 1,
+            'retry' => 3, 'published' => 1, 'cancelled' => 1];
+        foreach ($expected as $filter => $count) {
+            $response = $this->getJson($this->web.'?filter='.$filter)->assertOk()
+                ->assertJsonPath('data.total', $count)->assertJsonCount(min(25, $count), 'data.data');
+            $this->assertSame($expected, $response->json('summary'));
+            $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
+            $ids = array_column($response->json('data.data'), 'id');
+            if ($filter === 'credentials') $this->assertSame([$badId], $ids);
+            if ($filter === 'no_character') $this->assertSame([$missingId], $ids);
+            if ($filter === 'retry') $this->assertSame(array_reverse($retryIds), $ids);
+        }
+        $this->getJson($this->web.'?filter=unpublished&page=3')->assertOk()
+            ->assertJsonPath('data.current_page', 2)->assertJsonCount(7, 'data.data')->assertJsonPath('data.data.6.id', $first->id);
+        $this->getJson($this->web.'?status=rejected')->assertOk()->assertJsonPath('data.total', 3);
+        $this->getJson($this->web.'?filter=retry&status=rejected')->assertOk()->assertJsonPath('data.total', 1);
+        $this->postJson($this->web.'/'.$badId.'/retry')->assertOk();
+        $this->getJson($this->web.'?filter=credentials')->assertOk()->assertJsonPath('summary.active', 28)
+            ->assertJsonPath('summary.credentials', 0)->assertJsonCount(0, 'data.data');
+    }
+
+    public function test_tracking_search_is_literal_scoped_and_checks_permissions_before_counting(): void
+    {
+        $job = $this->enqueue(['account_name' => 'one_!%name']);
+        $other = $this->enqueue(['account_name' => 'one-two']);
+        $other->update(['status' => 'waiting_retry', 'error_code' => 'network_exhausted']);
+        $job->update(['status' => 'rejected', 'error_code' => 'invalid_credentials']);
+        $this->getJson($this->web.'?q='.rawurlencode('_!%'))->assertOk()->assertJsonPath('summary.all', 1)
+            ->assertJsonPath('data.data.0.id', $job->id)->assertJsonPath('data.data.0.categoryName', $this->category->name)
+            ->assertJsonMissingPath('data.data.0.account_password')->assertJsonMissingPath('data.data.0.lease_token')
+            ->assertJsonMissingPath('data.data.0.snapshot')->assertJsonMissingPath('data.data.0.manifest');
+        $this->getJson($this->web.'?q=%23'.$job->id)->assertOk()->assertJsonPath('summary.all', 1)
+            ->assertJsonPath('data.data.0.id', $job->id);
+        $this->getJson($this->web.'?q=one&server_game_id='.$job->server_game_id.'&category_id='.$job->category_id.'&filter=retry')
+            ->assertOk()->assertJsonPath('summary.all', 2)->assertJsonPath('summary.credentials', 1)
+            ->assertJsonPath('data.total', 1)->assertJsonPath('data.data.0.id', $other->id);
+        foreach (['server_game_id', 'category_id'] as $key) {
+            $this->getJson($this->web.'?'.$key.'='.($job->$key + 1))->assertOk()
+                ->assertJsonPath('summary.all', 0)->assertJsonPath('data.total', 0);
+        }
+        $viewer = User::factory()->create();
+        $viewer->assignRole('ctv')->givePermissionTo('nicks.create');
+        $this->actingAs($viewer);
+        foreach (['?filter=unpublished', '?q=one', '?q=%23'.$job->id.'&filter=credentials'] as $search) {
+            $response = $this->getJson($this->web.$search)->assertOk()->assertJsonCount(0, 'data.data');
+            $this->assertSame(0, array_sum($response->json('summary')));
+        }
+        $viewer->assignRole(Role::findOrCreate('admin', 'web'));
+        $this->getJson($this->web.'?filter=credentials')->assertOk()->assertJsonPath('summary.all', 2)
+            ->assertJsonPath('summary.credentials', 1)->assertJsonPath('data.data.0.id', $job->id);
+        $this->getJson($this->web.'?filter=unknown&server_game_id=0&category_id=-1&q='.str_repeat('a', 192))
+            ->assertUnprocessable()->assertJsonValidationErrors(['filter', 'server_game_id', 'category_id', 'q']);
+    }
+
     public function test_expired_worker_cannot_publish_or_renew_and_requires_admin_retry(): void
     {
         $job = $this->enqueue(); $claim = $this->claim(); $image = $this->upload($claim);
@@ -621,6 +1095,73 @@ class AccountAutoTest extends TestCase
     {
         return ['id' => $claim['id'], 'workerInstance' => $claim['workerInstance'], 'leaseToken' => $claim['leaseToken'],
             'phase' => $phase, 'message' => 'Tiếp tục '.$phase];
+    }
+
+    public function test_future_boost_requires_opt_in_and_a_fresh_or_manually_retried_claim(): void
+    {
+        $normal = $this->enqueue(['allowFutureBoost' => true, 'manifest' => ['manualFutureRetry' => true]]);
+        $claim = $this->claim();
+        $this->assertFalse($claim['allowFutureBoost']);
+        $this->assertNull($normal->fresh()->manifest);
+
+        $this->worker = (string) Str::uuid();
+        $future = $this->enqueue(['account_name' => 'boost', 'future_chest' => true]);
+        $claim = $this->claim();
+        $this->assertTrue($claim['allowFutureBoost']);
+        $this->assertSame($claim, $this->claim());
+        $this->signed('POST', $this->api.'/jobs/'.$future->id.'/complete',
+            [...$this->lease($claim), 'outcome' => 'invalid_credentials'])->assertOk();
+        $this->patchJson($this->web.'/'.$future->id, ['account_password' => 'corrected'])->assertOk();
+        $this->assertNull($this->claim());
+        $this->postJson($this->web.'/'.$future->id.'/retry')->assertOk()->assertJsonMissingPath('data.manifest');
+        $again = $this->claim();
+        $this->assertTrue($again['allowFutureBoost']);
+        $this->assertNotSame($claim['leaseToken'], $again['leaseToken']);
+        $this->assertSame($again, $this->claim());
+        $this->assertSame(2, $future->fresh()->attempts);
+
+        // A legacy lease without an explicit grant never gets one on replay.
+        $future->refresh()->update(['manifest' => null]);
+        $this->assertFalse($this->claim()['allowFutureBoost']);
+    }
+
+    public function test_sync_future_boost_is_not_granted_again_after_timeout_or_machine_handoff(): void
+    {
+        $future = $this->enqueue(['future_chest' => true]);
+        $normal = $this->enqueue(['account_name' => 'normal']);
+        $first = $this->activateCaptureSync();
+        $jobs = $this->captureSync($first, 2)->assertOk()->json('data.jobs');
+        $this->assertSame([$future->id, $normal->id], array_column($jobs, 'id'));
+        $this->assertSame([true, false], array_column($jobs, 'allowFutureBoost'));
+        $this->assertSame($jobs, $this->captureSync($first, 2)->assertOk()->json('data.jobs'));
+        $this->travel(4)->minutes();
+        $expired = $this->captureSync($first, 1)->assertOk()->json('data.jobs.0');
+        $this->assertSame($future->id, $expired['id']);
+        $this->assertNotSame($jobs[0]['leaseToken'], $expired['leaseToken']);
+        $this->assertFalse($expired['allowFutureBoost']);
+        $this->assertSame($expired, $this->captureSync($first, 1)->assertOk()->json('data.jobs.0'));
+
+        $this->worker = $expired['workerInstance'];
+        $this->signed('POST', $this->api.'/jobs/'.$future->id.'/complete',
+            [...$this->lease($expired), 'outcome' => 'invalid_credentials'])->assertOk();
+        $this->postJson($this->web.'/'.$future->id.'/retry')->assertOk();
+        $manual = $this->captureSync($first, 2)->assertOk()->json('data.jobs');
+        $claim = collect($manual)->firstWhere('id', $future->id);
+        $this->assertTrue($claim['allowFutureBoost']);
+        $second = $this->activateCaptureSync();
+        $handoff = $this->captureSync($second, 1)->assertOk()->json('data.jobs.0');
+        $this->assertSame($future->id, $handoff['id']);
+        $this->assertNotSame($claim['leaseToken'], $handoff['leaseToken']);
+        $this->assertFalse($handoff['allowFutureBoost']);
+        $this->assertSame($handoff, $this->captureSync($second, 1)->assertOk()->json('data.jobs.0'));
+
+        $this->worker = $handoff['workerInstance'];
+        $this->signed('POST', $this->api.'/jobs/'.$future->id.'/complete',
+            [...$this->lease($handoff), 'outcome' => 'network_exhausted'])->assertOk();
+        $this->activateCaptureSync();
+        $legacy = $this->claim();
+        $this->assertSame($future->id, $legacy['id']);
+        $this->assertFalse($legacy['allowFutureBoost']);
     }
 
     public function test_sync_claims_multiple_jobs_once_and_replays_only_unseen_captures(): void
@@ -907,4 +1448,152 @@ class AccountAutoTest extends TestCase
         $this->captureSync($next, 10)->assertOk()->assertJsonCount(0, 'data.jobs');
         foreach ($saved as $row) $this->assertSame($row->getAttributes(), $row->fresh()->getAttributes());
     }
+    private function captureRecoverySync(string $instance, int $limit = 10, array $override = [])
+    {
+        return $this->signed('POST', $this->api.'/sync', [...[
+            'instance' => $instance, 'limit' => $limit, 'active' => [], 'captureRetryVersion' => 1,
+        ], ...$override]);
+    }
+
+    private function transientCaptureReceipt(AccountAutoJob $job, string $instance, string $message, string $code = 'capture_failed'): array
+    {
+        $claim = $this->captureSync($instance, 1)->assertOk()->json('data.jobs.0');
+        $this->assertSame($job->id, $claim['id']);
+        $this->worker = $claim['workerInstance'];
+        $body = [...$this->lease($claim), 'outcome' => 'failed', 'message' => $message];
+        $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', $body)->assertOk();
+        if ($code !== 'failed') $job->refresh()->update(['status' => 'waiting_retry', 'error_code' => $code]);
+        return [$claim, $body];
+    }
+
+    public function test_capable_capture_retry_resumes_failed_receipt_after_cooldown_without_rearming_gems(): void
+    {
+        $job = $this->enqueue(['future_chest' => true]);
+        $instance = $this->activateCaptureSync();
+        [$old, $body] = $this->transientCaptureReceipt($job, $instance,
+            'Game yêu cầu chờ đăng nhập rồi đóng kết nối. Hãy đăng lại sau thời gian chờ.', 'failed');
+        $this->assertTrue($old['allowFutureBoost']);
+        $this->assertSame('failed', $job->fresh()->status);
+        $this->assertNotNull($job->fresh()->result_hash);
+        $this->captureRecoverySync($instance)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->travel(59)->seconds();
+        $this->captureRecoverySync($instance)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->assertSame('failed', $job->fresh()->status);
+        $this->travel(1)->seconds();
+        $new = $this->captureRecoverySync($instance, 1)->assertOk()->json('data.jobs.0');
+        $this->assertSame($job->id, $new['id']);
+        $this->assertNotSame($old['leaseToken'], $new['leaseToken']);
+        $this->assertFalse($new['allowFutureBoost']);
+        $this->assertTrue($job->fresh()->manifest['autoCaptureRecovery']);
+        $this->assertSame(2, $job->fresh()->attempts);
+        $this->assertSame($this->seller->id, $job->fresh()->user_id);
+        $this->assertNull($job->fresh()->result_hash);
+        $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', $body)->assertConflict();
+        $this->assertSame($new, $this->captureRecoverySync($instance, 1)->assertOk()->json('data.jobs.0'));
+        $this->assertSame(2, $job->fresh()->attempts);
+    }
+
+    public function test_capture_retry_capability_is_explicit_and_stopping_or_old_tools_leave_legacy_job_untouched(): void
+    {
+        $job = $this->enqueue();
+        $instance = $this->activateCaptureSync();
+        $this->transientCaptureReceipt($job, $instance,
+            'Lỗi chụp: Phiên game đã thay đổi hoặc mất kết nối. Bộ ảnh chưa hoàn tất. Đã hết lượt đăng nhập lại. Xem game.log của job.');
+        $this->travel(61)->seconds();
+        $before = $job->fresh()->getAttributes();
+        $this->captureSync($instance, 1)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->captureRecoverySync($instance, 0)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->captureRecoverySync($instance, 1, ['captureRetryVersion' => 2])->assertUnprocessable();
+        $this->captureRecoverySync($instance, 1, ['captureRetryVersion' => 0])->assertUnprocessable();
+        $this->assertSame($before, $job->fresh()->getAttributes());
+        $new = $this->captureRecoverySync($instance, 1)->assertOk()->json('data.jobs.0');
+        $this->assertSame($job->id, $new['id']);
+        $this->assertSame('processing', $job->fresh()->status);
+    }
+
+    public function test_capture_retry_obeys_stored_and_message_countdowns_instead_of_sync_interval(): void
+    {
+        $job = $this->enqueue();
+        $instance = $this->activateCaptureSync();
+        $this->transientCaptureReceipt($job, $instance, 'Game yêu cầu chờ đăng nhập lại. Chờ 120 giây.');
+        $job->refresh()->update(['manifest' => [...$job->manifest, 'loginWaitSeconds' => 180]]);
+        $this->travel(120)->seconds();
+        $this->captureRecoverySync($instance)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->travel(59)->seconds();
+        $this->captureRecoverySync($instance)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->travel(1)->seconds();
+        $this->captureRecoverySync($instance, 1)->assertOk()->assertJsonPath('data.jobs.0.id', $job->id);
+    }
+
+    public function test_capture_retry_does_not_accept_substrings_or_terminal_edited_published_and_upload_jobs(): void
+    {
+        $instance = $this->activateCaptureSync();
+        $message = 'Game yêu cầu chờ đăng nhập rồi đóng kết nối. Hãy đăng lại sau thời gian chờ.';
+        $cases = [
+            ['failed', 'capture_failed', 'Không xác định. '.$message, []],
+            ['waiting_retry', 'capture_failed', 'Sai tài khoản hoặc mật khẩu.', []],
+            ['rejected', 'capture_failed', $message, []],
+            ['failed', 'invalid_credentials', $message, []],
+            ['waiting_retry', 'no_character', $message, []],
+            ['waiting_retry', 'configuration_changed', $message, []],
+            ['waiting_retry', 'permission_revoked', $message, []],
+            ['published', 'capture_failed', $message, []],
+            ['cancelled', 'capture_failed', $message, []],
+            ['waiting_retry', 'capture_failed', $message, ['phase' => 'upload']],
+            ['waiting_retry', 'capture_failed', $message, ['active_key' => null]],
+            ['waiting_retry', 'capture_failed', $message, ['worker_instance' => null, 'lease_token' => null]],
+        ];
+        $saved = [];
+        foreach ($cases as $index => [$status, $code, $reason, $extra]) {
+            $job = $this->enqueue(['account_name' => 'do-not-revive-'.$index]);
+            $this->transientCaptureReceipt($job, $instance, $message);
+            $job->refresh()->update([...['status' => $status, 'error_code' => $code, 'error_message' => $reason], ...$extra]);
+            $saved[] = $job->fresh();
+        }
+        $this->travel(61)->seconds();
+        $this->captureRecoverySync($instance)->assertOk()->assertJsonCount(0, 'data.jobs');
+        foreach ($saved as $job) $this->assertSame($job->getAttributes(), $job->fresh()->getAttributes());
+    }
+
+    public function test_capture_retry_revalidates_owner_permissions_and_original_endpoint(): void
+    {
+        $one = $this->enqueue();
+        $instance = $this->activateCaptureSync();
+        $this->transientCaptureReceipt($one, $instance, 'Game đóng kết nối trong lúc chờ đăng nhập lại.');
+        $two = $this->enqueue(['account_name' => 'endpoint-changed']);
+        $this->transientCaptureReceipt($two, $instance, 'Game đóng kết nối trong lúc chờ đăng nhập lại.');
+        DB::table('server_game_login')->where('id', $two->server_game_id)->update(['port' => 14447]);
+        $this->travel(61)->seconds();
+        $this->captureRecoverySync($instance)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->assertSame('configuration_changed', $two->fresh()->error_code);
+        $this->assertSame('failed', $two->fresh()->status);
+        DB::table('server_game_login')->where('id', $two->server_game_id)->update(['port' => 14445]);
+        $three = $this->enqueue(['account_name' => 'permission-revoked']);
+        $this->transientCaptureReceipt($three, $instance, 'Game đóng kết nối trong lúc chờ đăng nhập lại.');
+        $this->seller->revokePermissionTo('nicks.create');
+        $this->travel(61)->seconds();
+        $this->captureRecoverySync($instance)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->assertSame('permission_revoked', $three->fresh()->error_code);
+        $this->assertSame('rejected', $three->fresh()->status);
+    }
+
+    public function test_capture_retry_keeps_other_active_capture_lease_and_does_not_rearm_zero_attempt_legacy_job(): void
+    {
+        $job = $this->enqueue(['future_chest' => true]);
+        $instance = $this->activateCaptureSync();
+        $this->transientCaptureReceipt($job, $instance, 'Đã thử hết proxy và IP máy.', 'network_exhausted');
+        // A legacy receipt can have a zero attempt counter. Explicit auto recovery
+        // must not turn that into a fresh/manual permission to spend another gem.
+        $job->refresh()->update(['attempts' => 0, 'manifest' => [...$job->manifest, 'manualFutureRetry' => true]]);
+        $busy = $this->enqueue(['account_name' => 'live-other-account']);
+        $claim = $this->captureSync($instance, 1)->assertOk()->json('data.jobs.0');
+        $this->travel(61)->seconds();
+        $new = $this->captureRecoverySync($instance, 1, ['active' => [$this->activeCapture($claim)]])
+            ->assertOk()->assertJsonPath('data.inactive', [])->json('data.jobs.0');
+        $this->assertSame($job->id, $new['id']);
+        $this->assertFalse($new['allowFutureBoost']);
+        $this->assertSame($claim['leaseToken'], $busy->fresh()->lease_token);
+        $this->assertSame(1, $busy->fresh()->attempts);
+    }
+
 }

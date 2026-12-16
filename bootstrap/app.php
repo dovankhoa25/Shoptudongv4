@@ -28,7 +28,7 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         // Game passwords are opaque values; match Laravel's existing password exceptions.
-        $middleware->trimStrings(except: ['account_password']);
+        $middleware->trimStrings(except: ['account_password', 'account_password_confirmation', 'capture_password']);
         $middleware->replace(\Illuminate\Http\Middleware\TrustProxies::class,
             \App\Http\Middleware\ResolveSecurityClientIp::class);
         $middleware->prepend(\App\Http\Middleware\ApplyFrontendClientCors::class);
@@ -42,7 +42,8 @@ return Application::configure(basePath: dirname(__DIR__))
             \Illuminate\Session\Middleware\AuthenticateSession::class,
             \App\Http\Middleware\RequireApprovedAdminDevice::class,
             \App\Http\Middleware\HandleInertiaRequests::class,
-            \Illuminate\Http\Middleware\AddLinkHeadersForPreloadedAssets::class,
+            // Keep the Link header small on full page loads. Vite still emits all preload tags in HTML.
+            \Illuminate\Http\Middleware\AddLinkHeadersForPreloadedAssets::using(5),
         ]);
         $middleware->api(prepend: [\App\Http\Middleware\EnforceIpBlock::class]);
         $middleware->alias([
@@ -57,6 +58,7 @@ return Application::configure(basePath: dirname(__DIR__))
         //
     })
     ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->dontFlash(['account_password', 'account_password_confirmation', 'capture_password']);
         $exceptions->shouldRenderJsonWhen(function (Request $request, \Throwable $exception): bool {
             return $request->is('api/*', 'app/*') || $request->expectsJson();
         });

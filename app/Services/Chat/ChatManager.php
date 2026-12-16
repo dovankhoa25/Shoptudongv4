@@ -73,10 +73,14 @@ class ChatManager
                 : null;
             User::query()->whereKey($customer->getKey())->lockForUpdate()->firstOrFail();
 
-            $suggestedAssigneeId = $type && $subject
-                ? $this->subjects->suggestedAssigneeId($type, $subject)
-                : null;
-            $assigneeId = $this->eligibleAssigneeId($suggestedAssigneeId, $customer);
+            $handover = (bool) ($attributes['handover_support'] ?? false);
+            if ($handover && ($type !== 'nick_order' || $subject?->status !== 'completed' || $subject->handover_status !== 'waiting_admin')) {
+                throw ValidationException::withMessages([
+                    'handover_support' => 'Đơn này không còn chờ admin bàn giao. Vui lòng tải lại lịch sử mua nick.',
+                ]);
+            }
+
+            $assigneeId = null;
             $conversation = null;
             $previousAssigneeId = null;
             $resolutionAction = null;
@@ -95,7 +99,14 @@ class ChatManager
                     ]);
                 }
 
-                if (! $conversation) {
+                if ($handover) {
+                    $assigneeId = $this->handoverAdminId($customer, $conversation?->assigned_to_id);
+                } elseif ($subject) {
+                    $assigneeId = $this->eligibleAssigneeId($this->subjects->suggestedAssigneeId($type, $subject), $customer);
+                }
+
+                // Keep unrelated general messages separate when the customer contacts an admin.
+                if (! $conversation && ! $handover) {
                     $generalConversation = ChatConversation::query()
                         ->where('customer_id', $customer->getKey())
                         ->whereNull('subject_type')
@@ -208,7 +219,17 @@ class ChatManager
                 }
             }
 
-            if (! $created && $conversation->status === ChatConversation::STATUS_CLOSED) {
+            if ($handover && ! $created) {
+                $oldAssigneeId = $conversation->assigned_to_id;
+                if ($this->changeAssignee($conversation, $initiator, $assigneeId)) {
+                    $previousAssigneeId = $oldAssigneeId ? (int) $oldAssigneeId : null;
+                    $resolutionAction = 'assigned';
+                }
+            }
+
+            if (! $created && ($conversation->status === ChatConversation::STATUS_CLOSED
+                || ($handover && $conversation->status === ChatConversation::STATUS_RESOLVED))) {
+                $oldStatus = $conversation->status;
                 $resolutionAction = 'reopened';
                 $enteredActive = true;
                 $conversation->update([
@@ -221,7 +242,7 @@ class ChatManager
                     'conversation_id' => $conversation->id,
                     'actor_id' => $initiator->getKey(),
                     'event_type' => 'reopened',
-                    'old_value' => ['status' => ChatConversation::STATUS_CLOSED],
+                    'old_value' => ['status' => $oldStatus],
                     'new_value' => ['status' => ChatConversation::STATUS_WAITING_AGENT],
                 ]);
             }
@@ -718,6 +739,28 @@ class ChatManager
         ]);
 
         return true;
+    }
+
+    private function handoverAdminId(User $customer, ?int $currentId): int
+    {
+        // Unassigned nick chats are visible to their seller. Only route to an eligible admin.
+        $admin = User::query()
+            ->where('status', User::STATUS_ACTIVE)
+            ->whereKeyNot($customer->getKey())
+            ->whereHas('roles', fn ($roles) => $roles->where('guard_name', 'web')->whereIn('name', ['admin', 'super-admin']))
+            ->with(['roles.permissions', 'permissions'])
+            ->when($currentId, fn ($query) => $query->orderByRaw('CASE WHEN id = ? THEN 0 ELSE 1 END', [$currentId]))
+            ->orderBy('id')
+            ->get()
+            ->first(fn (User $agent): bool => $this->canBeAssignee($agent, (int) $customer->getKey()));
+
+        if (! $admin) {
+            throw ValidationException::withMessages([
+                'handover_support' => 'Hiện chưa có admin tiếp nhận tin nhắn. Đơn vẫn được giữ, vui lòng thử lại sau.',
+            ]);
+        }
+
+        return (int) $admin->getKey();
     }
 
     private function eligibleAssigneeId(?int $suggestedAssigneeId, User $customer): ?int

@@ -380,6 +380,8 @@ Route::prefix('admin')
                 Route::middleware(Permission::middleware(Permission::NicksCreate, Permission::NicksManage))->group(function () {
                     $controller = \App\Http\Controllers\Admin\AccountAutoController::class;
                     Route::get('/auto', [$controller, 'index'])->name('auto.index');
+                    Route::put('/auto/password-codes', [$controller, 'saveCode'])
+                        ->middleware(Permission::middleware(Permission::NickPasswordCodes))->name('auto.password-codes');
                     Route::post('/auto', [$controller, 'store'])->name('auto.store');
                     Route::patch('/auto/{id}', [$controller, 'update'])->whereNumber('id')->name('auto.update');
                     Route::post('/auto/{id}/retry', [$controller, 'retry'])->whereNumber('id')->name('auto.retry');
@@ -432,6 +434,13 @@ Route::prefix('admin')
                 });
             });
         });
+
+        Route::prefix('nick-orders/{order}/handover')->whereNumber('order')
+            ->middleware(Permission::middleware(Permission::NicksManage))->group(function () {
+                Route::post('review', [\App\Http\Controllers\Admin\NickHandoverController::class, 'review'])->name('nick-handover.review');
+                Route::post('inventory', [\App\Http\Controllers\Admin\NickHandoverController::class, 'inventory'])->name('nick-handover.inventory');
+                Route::post('complete', [\App\Http\Controllers\Admin\NickHandoverController::class, 'complete'])->name('nick-handover.complete');
+            });
 
         // hoàn tiền nick refund
         Route::put('nick-orders/{order}/refund', [NickController::class, 'refundNick'])

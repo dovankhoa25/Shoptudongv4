@@ -41,6 +41,7 @@ class AccountAutoService
             'request_id' => [$editing ? 'sometimes' : 'required', 'uuid'],
             'account_name' => 'required|string|max:191',
             'account_password' => [$editing ? 'sometimes' : 'required', 'string', 'min:1', 'max:64'],
+            'capture_password' => 'sometimes|required|string|max:64',
             'price' => 'required|integer|min:1|max:9999999999',
             'description' => 'nullable|string|max:10000', 'category_id' => 'required|integer|exists:categories,id',
             'future_chest' => 'sometimes|boolean',
@@ -50,6 +51,21 @@ class AccountAutoService
         if ($v['account_name'] === '') throw ValidationException::withMessages(['account_name' => 'Nhập tài khoản game.']);
         // Preserve the exact password, including spaces; never trim or normalize it.
         $category = $this->category($user, (int) $v['category_id']);
+        if (isset($v['account_password'])) {
+            $password = $v['account_password'];
+            $v['password_code'] = null;
+            if (in_array($password, NickPasswordCodes::CODES, true)) {
+                abort_unless(NickPasswordCodes::allowed($user), 403);
+                $secret = $v['capture_password'] ?? NickPasswordCodes::secret($user->id, $password);
+                if ($secret === null) throw ValidationException::withMessages(['account_password' => 'Mã mật khẩu cũ chưa có bản mã hóa. Hãy lưu lại mã trong cấu hình trước khi đăng.']);
+                NickPasswordCodes::validateCode($user, $category->id, $password, $secret);
+                $v['password_code'] = $password;
+                $v['account_password'] = $secret;
+            } else {
+                NickPasswordCodes::rejectShared($user->id, $password);
+            }
+        }
+        unset($v['capture_password']);
         $server = $this->loginServer((int) $v['server_game_id']);
         if (($v['future_chest'] ?? false) && self::TYPES[$category->id] !== 'mid')
             throw ValidationException::withMessages(['future_chest' => 'Chụp rương tương lai chỉ dùng cho acc tầm trung.']);
@@ -72,12 +88,16 @@ class AccountAutoService
             User::whereKey($user->id)->lockForUpdate()->firstOrFail();
             $existing = AccountAutoJob::where('user_id', $user->id)->where('request_id', $v['request_id'])->first();
             if ($existing) {
-                abort_unless($existing->account_name === $v['account_name'] && $existing->account_password === $v['account_password']
+                $expected = $existing->password_code !== null && $existing->status === 'published'
+                    ? NickPasswordCodes::fingerprint($user->id, $v['account_password']) : $v['account_password'];
+                abort_unless($existing->account_name === $v['account_name'] && $existing->account_password === $expected
+                    && $existing->password_code === $v['password_code']
                     && (int) $existing->category_id === (int) $v['category_id'] && (int) $existing->price === (int) $v['price']
                     && $existing->description === $v['description'] && $existing->future_chest === $v['future_chest']
                     && (int) $existing->server_game_id === (int) $v['server_game_id'] && (int) $existing->server_id === (int) $v['server_id'], 409, 'Mã yêu cầu đã dùng với nội dung khác.');
                 return $existing;
             }
+            NickHandover::ensureAvailable($user->id, $v['account_name'], $v['server_game_id']);
             $key = $this->activeKey($user, $v);
             if (AccountAutoJob::where('active_key', $key)->exists())
                 throw ValidationException::withMessages(['account_name' => 'Acc này đang chờ xử lý. Hãy sửa hoặc đăng lại dòng đã có.']);
@@ -109,11 +129,35 @@ class AccountAutoService
     {
         $owner = User::find($job->user_id);
         if (!$owner) throw ValidationException::withMessages(['account' => 'Người đăng không còn tồn tại.']);
+        NickPasswordCodes::checkJob($owner, $job);
         $category = $this->category($owner, $job->category_id);
         $endpoint = $this->loginServer((int) $job->server_game_id);
         if (self::TYPES[$category->id] !== $job->capture_type || (int) $endpoint->server_id !== (int) $job->server_id)
             throw ValidationException::withMessages(['server_game_id' => 'Kiểu chụp hoặc liên kết server đã thay đổi. Hãy cập nhật và đăng lại.']);
         return $endpoint;
+    }
+
+    // Called under the job lock, before assigning the new lease. Automatic handoff
+    // clears the manifest but keeps attempts. Only an explicit retry re-arms the grant.
+    public function futureBoostGrant(AccountAutoJob $job): array
+    {
+        if (!$job->future_chest || $job->capture_type !== 'mid') return [];
+
+        $fresh = (int) $job->attempts === 0 && $job->manifest === null;
+        $manual = ($job->manifest['manualFutureRetry'] ?? false) === true;
+
+        $automatic = ($job->manifest['autoCaptureRecovery'] ?? false) === true;
+        return ['allowFutureBoost' => !$automatic && $job->status === 'queued' && ($fresh || $manual),
+            ...($automatic ? ['autoCaptureRecovery' => true] : [])];
+    }
+
+    public function claimData(AccountAutoJob $job, object $endpoint): array
+    {
+        return ['id' => $job->id, 'leaseToken' => $job->lease_token, 'username' => $job->account_name, 'password' => $job->account_password,
+            'categoryId' => $job->category_id, 'captureType' => $job->capture_type, 'futureChest' => $job->future_chest, 'phase' => $job->phase,
+            'allowFutureBoost' => $job->future_chest && $job->capture_type === 'mid' && ($job->manifest['allowFutureBoost'] ?? false) === true,
+            'server' => ['id' => $job->server_game_id, 'host' => $endpoint->ip, 'port' => (int) $endpoint->port,
+                'serverIndex' => $job->server_index, 'name' => $endpoint->name]];
     }
 
     public function phase(AccountAutoJob $job, ?string $phase): void
@@ -135,7 +179,8 @@ class AccountAutoService
 
     public function safeMessage(AccountAutoJob $job, ?string $message): string
     {
-        $message = str_replace([$job->account_password, $job->account_name], '[hidden]', (string) $message);
+        $password = (string) $job->account_password;
+        $message = str_replace([$password, trim($password), $job->account_name], '[hidden]', (string) $message);
         return Str::limit(preg_replace('/[\x00-\x1F\x7F]/u', ' ', $message) ?: '', 950, '');
     }
 
@@ -186,10 +231,12 @@ class AccountAutoService
     public function publish(AccountAutoJob $job, array $v): Nick
     {
         $owner = User::findOrFail($job->user_id);
+        NickPasswordCodes::checkJob($owner, $job);
         $category = $this->category($owner, $job->category_id);
         $endpoint = $this->loginServer((int) $job->server_game_id);
         abort_unless(self::TYPES[$category->id] === $job->capture_type && (int) $endpoint->server_id === (int) $job->server_id,
             422, 'Kiểu chụp hoặc liên kết server đã thay đổi. Yêu cầu đăng lại.');
+        NickHandover::ensureAvailable($owner->id, $job->account_name, $job->server_game_id);
         [$uploads, $images] = $this->validateSuccess($job, $v);
         abort_if(Nick::withoutUserOwnedScope()->where('user_id', $job->user_id)->where('category_id', $job->category_id)
             ->where('account_name', $job->account_name)->where('status', 'not_sold')
@@ -200,7 +247,9 @@ class AccountAutoService
         $snapshot = $this->snapshot($v['snapshot']);
         $listings = app(NickListingService::class);
         $nick = $listings->create(['user_id' => $job->user_id, 'category_id' => $job->category_id,
-            'account_name' => $job->account_name, 'account_password' => $job->account_password,
+            'account_name' => $job->account_name,
+            'requires_handover' => $job->password_code !== null,
+            'account_password' => $job->password_code !== null ? '' : $job->account_password,
             'price' => $job->price, 'description' => $job->description ?? '', 'listing_type' => 'normal', 'status' => 'not_sold']);
         $attributeData = ['character' => ['gender' => $snapshot['gender'], 'power' => $snapshot['power']]];
         foreach (['equipped', 'bag', 'chest', 'futureChest'] as $location)
@@ -211,6 +260,11 @@ class AccountAutoService
         foreach ($v['imageIds'] as $position => $id) {
             $source = $images->get($id);
             AccountAutoImages::withImageLimit(fn () => $listings->copyImage($nick, $source, $position));
+        }
+        if ($job->password_code !== null) {
+            // Keep the exact per-account secret encrypted for its eventual paid handover.
+            $job->handover_login_password = $job->account_password;
+            $job->account_password = NickPasswordCodes::fingerprint($job->user_id, $job->account_password);
         }
         $job->forceFill(['status' => 'published', 'nick_id' => $nick->id, 'manifest' => Arr::only($v['manifest'],
             ['schemaVersion', 'imageSource', 'coverMethod', 'captureType', 'characterId', 'taskId', 'futureChestStatus', 'listingReady', 'selectedItemCount', 'uploadImages']),
@@ -223,8 +277,12 @@ class AccountAutoService
     {
         $safe = Arr::only($data, ['name', 'id', 'captureType', 'taskId', 'power', 'potential', 'hp', 'ki', 'damage', 'gender', 'critical', 'armor', 'futureChestStatus', 'futureChestCapacity']);
         foreach (['equipped', 'bag', 'chest', 'discipleEquipped', 'futureChest'] as $key) {
+            if (!is_array($data[$key] ?? null) || !array_is_list($data[$key])) {
+                $safe['incomplete'][] = $key;
+            }
             $safe[$key] = array_map(function ($item) {
                 $result = Arr::only($item, ['slot', 'templateId', 'itemType', 'selectedDetail', 'name', 'quantity']);
+                if (!is_array($item['options'] ?? null)) $result['incomplete'] = true;
                 $result['options'] = array_map(fn ($o) => Arr::only($o, ['id', 'param', 'text']), $item['options'] ?? []);
                 return $result;
             }, $data[$key] ?? []);

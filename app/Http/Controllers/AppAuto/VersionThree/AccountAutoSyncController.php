@@ -12,11 +12,12 @@ final class AccountAutoSyncController extends Controller
     {
         $v = $r->validate([
             'instance' => 'required|uuid', 'limit' => 'required|integer|min:0|max:100',
+            'captureRetryVersion' => 'sometimes|integer|in:1',
             'active' => 'present|array|list|max:500', 'active.*.id' => 'required|integer|min:1|distinct',
             'active.*.workerInstance' => 'required|uuid', 'active.*.leaseToken' => 'required|uuid',
             'active.*.phase' => 'required|in:capture,upload', 'active.*.message' => 'nullable|string|max:250',
         ]);
-        $data = $sync->run($v['instance'], (int) $v['limit'], $v['active']);
+        $data = $sync->run($v['instance'], (int) $v['limit'], $v['active'], (int) ($v['captureRetryVersion'] ?? 0));
         return response()->json(['success' => true, 'data' => $data])->header('Cache-Control', 'no-store');
     }
 

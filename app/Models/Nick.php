@@ -17,6 +17,7 @@ class Nick extends Model implements HasMedia
     protected $fillable = [
         'account_name',
         'account_password',
+        'requires_handover',
         'price',
         'description',
         'image',

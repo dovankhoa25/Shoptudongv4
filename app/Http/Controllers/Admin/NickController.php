@@ -113,6 +113,9 @@ class NickController extends Controller
     {
         $user = $request->user();
 
+        \App\Services\NickPasswordCodes::rejectShared($user->id, $request->input('account_password'));
+        \App\Services\NickHandover::ensureAvailable($user->id, $request->input('account_name'));
+
         // Kiểm tra duplicate trước khi tạo
         $exists = Nick::where([
             'user_id' => Auth::id(),
@@ -312,7 +315,7 @@ class NickController extends Controller
     public function update(UpdateNickRequest $request, Nick $nick)
     {
         $this->authorize('update', $nick);
-        if ($nick->game_account_id && ($request->input('account_name') !== $nick->account_name || $request->input('account_password') !== $nick->account_password)) {
+        if (($nick->game_account_id || $nick->requires_handover) && ($request->input('account_name') !== $nick->account_name || $request->input('account_password') !== $nick->account_password)) {
             return redirect()->back()->with('error', 'Tin cũ gắn với dữ liệu game. Giữ nguyên tài khoản và mật khẩu khi sửa tin.');
         }
 
@@ -323,7 +326,13 @@ class NickController extends Controller
         DB::beginTransaction();
 
         try {
+            $nick = Nick::whereKey($nick->id)->lockForUpdate()->firstOrFail();
+            if ($nick->status !== 'not_sold') {
+                DB::rollBack();
+                return back()->with('error', 'Tin đã bán, không thể chỉnh sửa.');
+            }
             if ($request->input('account_password') !== $nick->account_password) {
+                \App\Services\NickPasswordCodes::rejectShared($nick->user_id, $request->input('account_password'));
                 $encryptedPassword = AccountEncrypt::encrypt($request->input('account_password'));
             } else {
                 $encryptedPassword = $nick->account_password;
@@ -462,8 +471,9 @@ class NickController extends Controller
             ApiCache::clearGroups(['public:nick']);
             return back()->with('success', 'Đã ngừng bán. Có thể sửa và đăng lại tại Acc & kho đồ NRO.');
         }
-        $nick->status = 'deleted';
-        $nick->save();
+        if (!Nick::whereKey($nick->id)->where('status', $nick->status)->update(['status' => 'deleted'])) {
+            return back()->with('error', 'Trạng thái tin vừa thay đổi. Hãy tải lại.');
+        }
 
         NickAttribute::where('nick_id', $nick->id)->delete();
 
@@ -482,7 +492,11 @@ class NickController extends Controller
         $user = $request->user();
         $canViewAllAdminData = $user->canViewAllAdminData();
 
-        $query = NickOrder::with(['nick.category', 'buyer', 'seller']);
+        $query = NickOrder::with(['nick.category', 'buyer', 'seller'])
+            ->addSelect(['has_capture' => \App\Models\AccountAutoJob::select('id')
+                ->whereColumn('account_auto_jobs.nick_id', 'nick_orders.nick_id')
+                ->whereColumn('account_auto_jobs.user_id', 'nick_orders.seller_id')
+                ->where('status', 'published')->limit(1)]);
 
         // Nếu không phải admin thì chỉ xem được đơn hàng của mình
         if (! $canViewAllAdminData) {
@@ -505,6 +519,13 @@ class NickController extends Controller
         if ($request->filled('status')) {
             $query->where('status', $request->status);
             $statsQuery->where('status', $request->status);
+        }
+
+        $handover = $request->validate(['handover_status' => 'nullable|string|in:ready,preparing,waiting_admin']);
+        if (isset($handover['handover_status'])) {
+            foreach ([$query, $statsQuery] as $builder) {
+                $builder->where('status', 'completed')->where('handover_status', $handover['handover_status']);
+            }
         }
 
         // Buyer filter
@@ -551,7 +572,7 @@ class NickController extends Controller
 
         return Inertia::render('Admin/NickOrders/Index', [
             'orders' => NickOrderResource::collection($orders),
-            'filters' => $request->only(['search', 'status', 'buyer_id', 'seller_id', 'date_from', 'date_to']),
+            'filters' => $request->only(['search', 'status', 'handover_status', 'buyer_id', 'seller_id', 'date_from', 'date_to']),
             'stats' => $stats,
         ]);
     }
@@ -588,11 +609,16 @@ class NickController extends Controller
                     ->with('info', 'nick đã được hoàn rồi');
             }
 
+            if ($order->auto_handover_phase === 'verify_change') {
+                DB::rollBack();
+                return response()->json(['message' => 'Tool đang xác minh lần đổi mật khẩu. Chờ kết quả trước khi hoàn tiền.'], 409);
+            }
+
             // Lock user rows để tránh race condition
             $buyer = User::where('id', $order->buyer_id)->lockForUpdate()->first();
             $seller = User::where('id', $order->seller_id)->lockForUpdate()->first();
 
-            $nick = $order->nick;
+            $nick = Nick::withoutUserOwnedScope()->whereKey($order->nick_id)->lockForUpdate()->firstOrFail();
 
             // ---- Buyer + refund ----
             $buyerOldBalance = $buyer->balance;
@@ -672,9 +698,11 @@ class NickController extends Controller
             }
 
             // ---- Update order ----
-            $order->update([
+            $order->forceFill([
                 'status' => 'refunded',
-            ]);
+                'recheck_at' => null,
+                'handover_password' => null, 'handover_candidate' => null, 'auto_handover_phase' => 'admin',
+            ])->save();
 
             // ---- Nick về lại shop ----
             $nick->update([

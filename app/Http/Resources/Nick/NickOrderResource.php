@@ -2,7 +2,7 @@
 
 namespace App\Http\Resources\Nick;
 
-use App\Helpers\AccountEncrypt;
+use App\Services\NickHandover;
 use App\Http\Resources\Nick\NickResource;
 use App\Http\Resources\User\UserResource;
 use Illuminate\Http\Request;
@@ -24,6 +24,14 @@ class NickOrderResource extends JsonResource
             'price'       => $this->price,
             'commission'  => $this->commission,
             'status'      => $this->status,
+            'handover_status' => $this->handover_status,
+            'auto_handover_phase' => $this->auto_handover_phase,
+            'check_status' => $this->has_capture ? 'captured' : 'unchecked',
+            'inventory_review' => $this->inventory_review,
+            'recheck_at' => $this->recheck_at?->toISOString(),
+            'handover_reason' => NickHandover::reason($this->resource),
+            'can_manage_handover' => $this->status === 'completed' && $this->handover_status !== 'ready'
+                && $this->auto_handover_phase !== 'verify_change' && NickHandover::canManage($request->user()),
 
 
             'created_at'  => $this->created_at,
@@ -37,7 +45,7 @@ class NickOrderResource extends JsonResource
                 return [
                     'id' => $this->nick->id,
                     'account_name' => $this->nick->account_name,
-                    'account_password' => AccountEncrypt::decrypt($this->nick->account_password),
+                    'account_password' => $this->nick->requires_handover ? null : $this->resource->buyerPassword($this->nick),
                     'price' => $this->nick->price,
                     'image'            => $this->nick->image,
                     'attribute_cache_json' => $this->nick->attribute_cache_json,

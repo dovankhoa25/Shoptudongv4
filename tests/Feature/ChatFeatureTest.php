@@ -11,6 +11,8 @@ use App\Models\ChatConversation;
 use App\Models\ChatMessage;
 use App\Models\ChatParticipant;
 use App\Models\GoldTransaction;
+use App\Models\Nick;
+use App\Models\NickOrder;
 use App\Models\Server;
 use App\Models\Service;
 use App\Models\ServiceOrder;
@@ -181,6 +183,83 @@ class ChatFeatureTest extends TestCase
                 ->assertJsonPath('data.0.last_message', null)
                 ->assertJsonPath('data.0.latest_message_id', null);
         }
+    }
+
+    public function test_handover_support_routes_to_admin_and_keeps_general_chat_separate(): void
+    {
+        $buyer = User::factory()->create();
+        $seller = $this->agent('ctv', [AppPermission::ChatsView, AppPermission::ChatsReply]);
+        $this->agent('admin', [AppPermission::ChatsView]);
+        $admin = $this->agent('admin', [AppPermission::ChatsView, AppPermission::ChatsReply]);
+        $general = $this->conversationFor($buyer);
+        $order = $this->handoverOrder($buyer, $seller);
+        $payload = ['subject_type' => 'nick_order', 'subject_id' => $order->id, 'handover_support' => true];
+        Passport::actingAs($buyer, ['chat:read', 'chat:write']);
+
+        $id = $this->postJson('/api/chat/conversations/resolve', $payload)
+            ->assertCreated()->assertJsonPath('data.assignee.id', $admin->id)
+            ->assertJsonPath('data.subject.id', $order->id)
+            ->assertDontSee('private-password')->assertDontSee('account_password')->json('data.id');
+        $this->assertNull($general->refresh()->subject_type);
+        $this->postJson('/api/chat/conversations/resolve', $payload)
+            ->assertOk()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseCount('chat_conversations', 2);
+        $this->assertFalse($seller->can('view', ChatConversation::findOrFail($id)));
+    }
+
+    public function test_handover_support_reassigns_an_existing_seller_chat_and_reopens_it(): void
+    {
+        $buyer = User::factory()->create();
+        $seller = $this->agent('ctv', [AppPermission::ChatsView, AppPermission::ChatsReply]);
+        $admin = $this->agent('super-admin', [AppPermission::ChatsView, AppPermission::ChatsReply]);
+        $order = $this->handoverOrder($buyer, $seller);
+        $payload = ['subject_type' => 'nick_order', 'subject_id' => $order->id];
+        $id = $this->actingAs($buyer)->postJson('/chat/conversations/resolve', $payload)
+            ->assertCreated()->assertJsonPath('data.assignee.id', $seller->id)->json('data.id');
+        $chat = ChatConversation::findOrFail($id);
+        $chat->update(['status' => ChatConversation::STATUS_RESOLVED, 'resolved_at' => now()]);
+
+        $this->postJson('/chat/conversations/resolve', $payload + ['handover_support' => true])
+            ->assertOk()->assertJsonPath('data.id', $id)->assertJsonPath('data.assignee.id', $admin->id)
+            ->assertJsonPath('data.status', ChatConversation::STATUS_WAITING_AGENT);
+        $this->assertFalse($seller->can('view', $chat->refresh()));
+        $this->assertTrue($admin->can('send', $chat));
+        $this->assertDatabaseCount('chat_conversations', 1);
+    }
+
+    public function test_handover_support_validates_order_and_never_falls_back_to_the_seller(): void
+    {
+        $buyer = User::factory()->create();
+        $seller = $this->agent('ctv', [AppPermission::ChatsView, AppPermission::ChatsReply]);
+        $order = $this->handoverOrder($buyer, $seller);
+        $payload = ['subject_type' => 'nick_order', 'subject_id' => $order->id, 'handover_support' => true];
+        $this->actingAs($seller)->postJson('/chat/conversations/resolve', $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('subject_id');
+        $this->actingAs($buyer)->postJson('/chat/conversations/resolve', $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('handover_support');
+
+        $this->agent('admin', [AppPermission::ChatsView, AppPermission::ChatsReply]);
+        $order->forceFill(['handover_status' => 'ready'])->save();
+        $this->postJson('/chat/conversations/resolve', $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('handover_support');
+        $this->postJson('/chat/conversations/resolve', ['handover_support' => true])
+            ->assertUnprocessable()->assertJsonValidationErrors('handover_support');
+        $this->assertDatabaseCount('chat_conversations', 0);
+    }
+
+    private function handoverOrder(User $buyer, User $seller): NickOrder
+    {
+        $nick = Nick::create([
+            'account_name' => 'test-account', 'account_password' => 'private-password',
+            'price' => 10000, 'category_id' => 1, 'user_id' => $seller->id, 'status' => 'sold',
+        ]);
+        $order = new NickOrder([
+            'buyer_id' => $buyer->id, 'seller_id' => $seller->id, 'nick_id' => $nick->id,
+            'status' => 'completed', 'price' => $nick->price,
+        ]);
+        $order->forceFill(['handover_status' => 'waiting_admin'])->save();
+
+        return $order;
     }
 
     public function test_resolve_reuses_the_same_service_order_chat_and_rejects_another_users_order(): void

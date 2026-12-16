@@ -18,6 +18,8 @@ Schedule::command('frontend-cache:sync')->everyMinute()->withoutOverlapping();
 // Schedule command xóa nick cũ chạy hàng ngày lúc 3:00 AM
 Schedule::command('nicks:clean-old')->dailyAt('03:00');
 Schedule::command('nro:recover-receipts')->everyMinute()->withoutOverlapping();
+Schedule::call(fn () => \App\Services\NickHandover::refreshDue())
+    ->name('nicks:review-handovers')->everyMinute()->withoutOverlapping(5);
 Schedule::command('gold:cancel-stale')->everyMinute()->withoutOverlapping();
 Schedule::command('chat:purge-attachments')->dailyAt('04:30')->withoutOverlapping();
 Schedule::call(function (): void {

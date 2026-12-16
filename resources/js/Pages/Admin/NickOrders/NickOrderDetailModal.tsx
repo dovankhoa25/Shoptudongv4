@@ -16,6 +16,7 @@ import {
 } from '@ant-design/icons';
 import { formatDate, formatPrice } from '@/Utils/currencyHelper';
 import { INickOrder } from '@/InterFaces/nickOrder';
+import HandoverPanel, { awaitingHandover, HandoverStatus, LoginCheck } from './HandoverPanel';
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -160,7 +161,7 @@ export default function NickOrderDetailModal({
         >
             <div className="space-y-6">
                 {/* Status */}
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                         <Text strong className="text-gray-500 block mb-2">Trạng thái</Text>
                         <Tag
@@ -168,10 +169,16 @@ export default function NickOrderDetailModal({
                             icon={statusConfig.icon}
                             className="px-3 py-1"
                         >
-                            {statusConfig.text}
+                            {order.status === 'completed' && awaitingHandover(order) ? 'Đã thanh toán' : statusConfig.text}
                         </Tag>
+                        <HandoverStatus order={order} />
+                    </div>
+                    <div>
+                        <Text strong className="block mb-2">Khi đăng tin</Text>
+                        <LoginCheck order={order} />
                     </div>
                 </div>
+                {isOpen && <HandoverPanel key={order.id} order={order} />}
 
                 <Divider />
 
@@ -225,9 +232,11 @@ export default function NickOrderDetailModal({
                                                         <CrownOutlined className="text-yellow-500" />
                                                     )}
                                                 </div>
-                                                <Text strong className="text-red-600">
-                                                    MK: {order.nick.account_password || 'Chưa có thông tin'}
-                                                </Text>
+                                                {order.status !== 'refunded' && !awaitingHandover(order) && order.nick.account_password && (
+                                                    <Text strong className="text-red-600">
+                                                        MK: {order.nick.account_password}
+                                                    </Text>
+                                                )}
 
                                                 <div className="mt-1">
                                                     <Text type="secondary" className="text-sm">

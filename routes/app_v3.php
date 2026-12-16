@@ -7,6 +7,13 @@ use App\Http\Middleware\VersionThree\TradingHmac;
 use Illuminate\Support\Facades\Route;
 Route::middleware([TradingHmac::class, 'throttle:3000,1,trading-v3:'])->group(function (): void {
     Route::post('tool/activate',[\App\Http\Controllers\AppAuto\VersionThree\UnifiedToolController::class,'activate']);
+    Route::prefix('nick-handover')->group(function (): void {
+        $controller = \App\Http\Controllers\AppAuto\VersionThree\NickHandoverController::class;
+        Route::post('sync', [$controller, 'sync']);
+        Route::post('orders/{id}/inventory', [$controller, 'inventory'])->whereNumber('id');
+        Route::post('orders/{id}/start', [$controller, 'start'])->whereNumber('id');
+        Route::post('orders/{id}/complete', [$controller, 'complete'])->whereNumber('id');
+    });
     Route::prefix('account-auto')->group(function (): void {
         Route::post('sync', [\App\Http\Controllers\AppAuto\VersionThree\AccountAutoSyncController::class, 'sync']);
         Route::post('jobs/{id}/resume-upload', [\App\Http\Controllers\AppAuto\VersionThree\AccountAutoSyncController::class, 'resumeUpload'])->whereNumber('id');

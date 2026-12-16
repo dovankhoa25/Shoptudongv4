@@ -12,11 +12,11 @@ class AccountAutoJob extends Model implements HasMedia
     use InteractsWithMedia;
 
     protected $guarded = [];
-    protected $hidden = ['account_password', 'lease_token', 'result_hash', 'active_key', 'capture_key', 'claim_key'];
+    protected $hidden = ['handover_login_password', 'account_password', 'password_code', 'lease_token', 'result_hash', 'active_key', 'capture_key', 'claim_key'];
     public function nick() { return $this->belongsTo(Nick::class); }
     protected function casts(): array
     {
-        return ['account_password' => NroCredential::class, 'future_chest' => 'boolean',
+        return ['handover_login_password' => NroCredential::class, 'account_password' => NroCredential::class, 'future_chest' => 'boolean',
             'lease_until' => 'datetime', 'manifest' => 'array', 'snapshot' => 'array'];
     }
 }

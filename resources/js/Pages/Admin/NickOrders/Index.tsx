@@ -14,12 +14,14 @@ import { useTableFilters } from "@/Hooks/useTableFilters";
 import { formatDate, formatPrice } from '@/Utils/currencyHelper';
 import NickOrderDetailModal from './NickOrderDetailModal';
 import RefundModal from './RefundModal';
+import { awaitingHandover, HandoverStatus, LoginCheck } from './HandoverPanel';
 import { INickOrder } from '@/InterFaces/nickOrder';
 import { Card, Row, Col, Statistic, Badge } from 'antd';
 
 interface NickOrderFilters {
     search?: string;
     status?: string;
+    handover_status?: string;
     buyer_id?: number;
     seller_id?: number;
     date_from?: string;
@@ -46,9 +48,8 @@ export default function NickOrdersPage() {
     const toast = useToast();
 
     // Modal states
-    const [selectedOrder, setSelectedOrder] = useState<INickOrder | null>(null);
-    const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
-    const [isRefundModalOpen, setIsRefundModalOpen] = useState(false);
+    const [modal, setModal] = useState<{ id: number; type: 'detail' | 'refund' } | null>(null);
+    const selectedOrder = modal && orders.data.find(order => order.id === modal.id);
 
     // Table filters hook
     const {
@@ -83,13 +84,11 @@ export default function NickOrdersPage() {
 
     // Handlers
     const handleView = (order: INickOrder) => {
-        setSelectedOrder(order);
-        setIsDetailModalOpen(true);
+        setModal({ id: order.id, type: 'detail' });
     };
 
     const handleRefund = (order: INickOrder) => {
-        setSelectedOrder(order);
-        setIsRefundModalOpen(true);
+        setModal({ id: order.id, type: 'refund' });
     };
 
     const handleStatusChange = (order: INickOrder, newStatus: string) => {
@@ -185,6 +184,23 @@ export default function NickOrdersPage() {
             )
         },
         {
+            key: 'check_status',
+            title: 'Kiểm tra và bàn giao',
+            width: 198,
+            render: (_, order: INickOrder) => (
+                <div className="flex flex-col items-start gap-1.5">
+                    <LoginCheck order={order} />
+                    <HandoverStatus order={order} />
+                    {order.can_manage_handover && awaitingHandover(order) && (
+                        <button type="button" onClick={() => handleView(order)}
+                            className="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">
+                            Xử lý đơn #{order.id}
+                        </button>
+                    )}
+                </div>
+            )
+        },
+        {
             key: 'buyer',
             title: 'Người mua',
             width: 180,
@@ -267,13 +283,13 @@ export default function NickOrdersPage() {
                 { text: '✅ Hoàn thành', value: 'completed' },
                 { text: '↩️ Hoàn tiền', value: 'refunded' }
             ],
-            render: (status: string) => {
+            render: (status: string, order: INickOrder) => {
                 const config = getStatusConfig(status);
                 const Icon = config.icon;
                 return (
                     <div className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-medium border ${config.bgColor} ${config.textColor} ${config.borderColor}`}>
                         <Icon className="w-3 h-3 mr-1" />
-                        {config.text}
+                        {status === 'completed' && awaitingHandover(order) ? 'Đã thanh toán' : config.text}
                     </div>
                 );
             }
@@ -306,6 +322,17 @@ export default function NickOrdersPage() {
                 { label: 'Đã hoàn tiền', value: 'refunded' }
             ],
             value: currentFilters.status || ''
+        },
+        {
+            key: 'handover_status',
+            type: 'select' as const,
+            label: 'Bàn giao',
+            options: [
+                { label: 'Đang chuẩn bị', value: 'preparing' },
+                { label: 'Chờ admin xử lý', value: 'waiting_admin' },
+                { label: 'Đã bàn giao', value: 'ready' },
+            ],
+            value: currentFilters.handover_status || ''
         },
         {
             key: 'date_from',
@@ -420,7 +447,7 @@ export default function NickOrdersPage() {
                         label: 'Hoàn thành',
                         icon: CheckCircle,
                         handler: (order) => handleStatusChange(order, 'completed'),
-                        condition: (order) => order.status === 'pending',
+                        condition: (order) => order.status === 'pending' && !awaitingHandover(order),
                         className: 'text-green-600'
                     },
                     refund: {
@@ -440,23 +467,17 @@ export default function NickOrdersPage() {
             />
 
             {/* Modals */}
-            {selectedOrder && (
+            {modal && selectedOrder && (
                 <>
                     <NickOrderDetailModal
-                        isOpen={isDetailModalOpen}
-                        onClose={() => {
-                            setIsDetailModalOpen(false);
-                            setSelectedOrder(null);
-                        }}
+                        isOpen={modal.type === 'detail'}
+                        onClose={() => setModal(null)}
                         order={selectedOrder}
                         onStatusChange={handleStatusChange}
                     />
                     <RefundModal
-                        isOpen={isRefundModalOpen}
-                        onClose={() => {
-                            setIsRefundModalOpen(false);
-                            setSelectedOrder(null);
-                        }}
+                        isOpen={modal.type === 'refund'}
+                        onClose={() => setModal(null)}
                         order={selectedOrder}
                     />
                 </>

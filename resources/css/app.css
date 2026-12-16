@@ -3,12 +3,25 @@
 @tailwind utilities;
 
 /* Keep Tailwind's native input reset out of Ant Design's themed input wrappers. */
-.nro-account-modal .ant-input-affix-wrapper > input.ant-input {
+.nro-account-modal .ant-input-affix-wrapper > input.ant-input,
+.auto-publish-fields .ant-input-affix-wrapper > input.ant-input {
     background: transparent;
     color: inherit;
     border: 0;
     padding: 0;
     box-shadow: none;
+}
+/* Ant supplies the focus ring, validation border and background on the wrapper. */
+.auto-publish-fields .ant-input-affix-wrapper > input.ant-input {
+    font: inherit;
+    outline: none;
+    min-width: 0;
+}
+.auto-publish-fields .ant-input-affix-wrapper > input.ant-input:is(:autofill, :-webkit-autofill) {
+    /* Ant clears the inner shadow with !important on focus. */
+    box-shadow: inset 0 0 0 1000px var(--credential-bg) !important;
+    -webkit-text-fill-color: var(--credential-fg);
+    caret-color: var(--credential-fg);
 }
 .nro-account-modal .ant-form-item {
     margin-bottom: 16px;

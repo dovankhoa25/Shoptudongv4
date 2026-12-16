@@ -37,12 +37,14 @@ class AccountAutoController extends Controller
                         if (!$job || $job->status !== 'queued') return null;
                         $endpoint = $this->claimConfiguration($job, $service);
                         if (!$endpoint) return null;
+                        $grant = $service->futureBoostGrant($job);
                         $job->forceFill(['status' => 'processing', 'worker_instance' => $v['workerInstance'],
+                            'manifest' => $grant ?: null,
                             'claim_key' => $v['workerInstance'], 'capture_key' => $service->captureKey($job, $endpoint),
                             'phase' => 'capture', 'lease_token' => (string) Str::uuid(),
                             'lease_until' => now()->addMinutes(AccountAutoService::LEASE_MINUTES), 'attempts' => $job->attempts + 1,
                             'error_code' => null, 'error_message' => null, 'progress_message' => 'Tool đã nhận acc.'])->save();
-                        return $this->claimData($job, $endpoint);
+                        return $service->claimData($job, $endpoint);
                     }, 3);
                 } catch (QueryException $e) {
                     if (!$this->guardConflict($e)) throw $e;
@@ -69,7 +71,7 @@ class AccountAutoController extends Controller
                 ->where('lease_until', '>', now())->orderBy('id')->lockForUpdate()->first();
             if (!$job) return null;
             $endpoint = $this->claimConfiguration($job, $service);
-            return $endpoint ? $this->claimData($job, $endpoint) : null;
+            return $endpoint ? $service->claimData($job, $endpoint) : null;
         }, 3);
     }
 
@@ -88,14 +90,6 @@ class AccountAutoController extends Controller
                 'error_code' => 'permission_revoked', 'error_message' => 'Người đăng không còn quyền hoặc đã bị khóa.']);
         }
         return null;
-    }
-
-    private function claimData(AccountAutoJob $job, object $endpoint): array
-    {
-        return ['id' => $job->id, 'leaseToken' => $job->lease_token, 'username' => $job->account_name, 'password' => $job->account_password,
-            'categoryId' => $job->category_id, 'captureType' => $job->capture_type, 'futureChest' => $job->future_chest, 'phase' => $job->phase,
-            'server' => ['id' => $job->server_game_id, 'host' => $endpoint->ip, 'port' => (int) $endpoint->port,
-                'serverIndex' => $job->server_index, 'name' => $endpoint->name]];
     }
 
     public function heartbeat(Request $r, int $id, AccountAutoService $service)

@@ -76,12 +76,21 @@ class OrderController extends Controller
                 });
             })
             ->when($validated['status'] ?? null, function ($query) use ($validated): void {
+                if ($validated['status'] === 'pending') {
+                    $query->where(fn ($q) => $q->where('status', 'pending')
+                        ->orWhere(fn ($paid) => $paid->where('status', 'completed')
+                            ->whereIn('handover_status', ['preparing', 'waiting_admin'])));
+                    return;
+                }
                 $query->where('status', $validated['status']);
+                if ($validated['status'] === 'completed') {
+                    $query->where('handover_status', 'ready');
+                }
             })
             ->latest()
             ->paginate($this->perPage($request))
             ->withQueryString();
 
-        return NickOrderResource::collection($orders);
+        return NickOrderResource::collection($orders)->response()->header('Cache-Control', 'private, no-store');
     }
 }

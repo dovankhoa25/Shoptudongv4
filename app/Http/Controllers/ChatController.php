@@ -179,6 +179,7 @@ class ChatController extends Controller
                 ChatConversation::CATEGORY_PAYMENT_SUPPORT,
             ])],
             'subject_type' => ['nullable', Rule::in(ChatSubjectResolver::TYPES)],
+            'handover_support' => ['sometimes', 'boolean'],
             'subject_id' => ['nullable', 'integer', 'min:1'],
             'source_app' => ['nullable', 'string', 'max:64'],
             'source_url' => ['nullable', 'url', 'max:2048'],

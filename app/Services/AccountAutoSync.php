@@ -20,9 +20,9 @@ final class AccountAutoSync
 
     public function __construct(private readonly AccountAutoService $service) {}
 
-    public function run(string $instance, int $limit, array $active): array
+    public function run(string $instance, int $limit, array $active, int $captureRetryVersion = 0): array
     {
-        return DB::transaction(function () use ($instance, $limit, $active) {
+        return DB::transaction(function () use ($instance, $limit, $active, $captureRetryVersion) {
             $this->verifyMachine($instance);
 
             $active = array_column($active, null, 'id');
@@ -35,10 +35,86 @@ final class AccountAutoSync
                     if (!$job || !$this->renew($instance, $job, $active[$id])) $inactive[] = $id;
                 }
             }
+            if ($limit > 0 && $captureRetryVersion === 1) $this->recoverTransientCaptures($ids);
             $jobs = $limit > 0 ? $this->available($instance, $limit, $ids) : [];
             return ['jobs' => $jobs, 'inactive' => $inactive,
                 'imageBatchVersion' => 1, 'imageBatchMaxBytes' => AccountAutoImages::limit()];
         }, 3);
+    }
+
+
+    // Opt-in for tools that keep retrying transient captures. Old clients keep
+    // their existing manual-review behavior and terminal receipts.
+    private const TRANSIENT_CAPTURE_PREFIXES = [
+        'Game yêu cầu chờ đăng nhập rồi đóng kết nối.',
+        'Game đóng kết nối trong lúc chờ đăng nhập lại.',
+        'Game yêu cầu chờ đăng nhập hơn 300 giây.',
+        'Game yêu cầu chờ đăng nhập lại.',
+        'Game vẫn yêu cầu chờ hoặc đã đóng phiên khi chờ đăng nhập.',
+        'Game vẫn từ chối đăng nhập tạm thời sau 3 lần thử lại trên cùng kết nối.',
+        'Lỗi chụp: Phiên game đã thay đổi hoặc mất kết nối.',
+        'Phiên game đã thay đổi hoặc mất kết nối.',
+        'Đã thử hết proxy và IP máy.',
+        'Không mở được kết nối tới server game qua ',
+    ];
+
+    private function recoveryDue(AccountAutoJob $job): bool
+    {
+        if (!Str::startsWith((string) $job->error_message, self::TRANSIENT_CAPTURE_PREFIXES) || !$job->updated_at) return false;
+        $seconds = 60;
+        foreach (['retryAfterSeconds', 'loginWaitSeconds'] as $field) {
+            $stored = $job->manifest[$field] ?? null;
+            if (is_int($stored) || is_string($stored) && ctype_digit($stored)) {
+                if ((int) $stored > 86400) return false;
+                $seconds = max($seconds, (int) $stored);
+            }
+        }
+        if (preg_match_all('/(?<![0-9])([0-9]{1,6})\\s*(?:giây|seconds?)/ui', (string) $job->error_message, $matches)) {
+            foreach ($matches[1] as $value) {
+                if ((int) $value > 86400) return false;
+                $seconds = max($seconds, (int) $value);
+            }
+        }
+        return $job->updated_at->copy()->addSeconds($seconds)->lte(now());
+    }
+
+    private function recoverTransientCaptures(array $active): void
+    {
+        $after = 0;
+        do {
+            $ids = AccountAutoJob::whereIn('status', ['waiting_retry', 'failed'])
+                ->whereIn('error_code', ['capture_failed', 'network_exhausted', 'failed'])
+                ->where(function ($query) {
+                    foreach (self::TRANSIENT_CAPTURE_PREFIXES as $prefix) {
+                        $pattern = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $prefix).'%';
+                        $query->orWhereRaw("error_message LIKE ? ESCAPE '!'", [$pattern]);
+                    }
+                })
+                ->where('phase', 'capture')->whereNull('nick_id')
+                ->whereNotNull('active_key')->where('active_key', '<>', '')
+                ->whereNotNull('worker_instance')->whereNotNull('lease_token')
+                ->whereNull('claim_key')->whereNull('capture_key')
+                ->where('updated_at', '<=', now()->subSeconds(60))
+                ->whereNotIn('id', $active)->where('id', '>', $after)
+                ->orderBy('id')->limit(100)->pluck('id');
+            foreach ($ids as $id) {
+                $after = $id;
+                $job = AccountAutoJob::whereKey($id)->lockForUpdate()->first();
+                if (!$job || !in_array($job->status, ['waiting_retry', 'failed'], true)
+                    || !in_array($job->error_code, ['capture_failed', 'network_exhausted', 'failed'], true)
+                    || $job->phase !== 'capture' || $job->nick_id !== null || !$job->active_key
+                    || !$job->worker_instance || !$job->lease_token || $job->claim_key !== null || $job->capture_key !== null
+                    || !$this->recoveryDue($job)) continue;
+                // Validate the original claim fingerprint before clearing its receipt.
+                // Account ownership, role, category, endpoint and credentials must still match.
+                if (!$this->configuration($job)) continue;
+                $job->forceFill(['status' => 'queued', 'worker_instance' => null, 'lease_token' => null,
+                    'lease_until' => null, 'claim_key' => null, 'capture_key' => null, 'result_hash' => null,
+                    'manifest' => ['autoCaptureRecovery' => true], 'snapshot' => null, 'phase' => 'capture',
+                    'error_code' => null, 'error_message' => null,
+                    'progress_message' => 'Tool sẽ tự thử lại lượt chụp sau lỗi tạm thời.'])->save();
+            }
+        } while ($ids->count() === 100);
     }
 
     private function verifyMachine(string $instance): void
@@ -97,11 +173,7 @@ final class AccountAutoSync
         $this->service->phase($job, $row['phase']);
         if (!$lateCapture) {
             $message = $row['message'] ?? ($row['phase'] === 'upload' ? 'Đang gửi ảnh.' : 'Đang chụp acc.');
-            // Laravel trims incoming messages; the stored password itself must retain its exact spaces.
-            $text = $this->service->safeMessage($job, $message);
-            $password = trim((string) $job->account_password);
-            if ($password !== '') $text = str_replace($password, '[hidden]', $text);
-            $job->progress_message = Str::limit($text, 250, '');
+            $job->progress_message = Str::limit($this->service->safeMessage($job, $message), 250, '');
         }
         $job->lease_until = now()->addMinutes(AccountAutoService::LEASE_MINUTES);
         try {
@@ -119,8 +191,7 @@ final class AccountAutoSync
         return Uuid::uuid5($instance, 'account-auto/'.$id)->toString();
     }
 
-    // The unpublished manifest stores only a hash until normal publication
-    // replaces it with gallery metadata. Never persist a duplicate password.
+    // Publication replaces the private claim hash and boost grant with gallery metadata.
     private function fingerprint(AccountAutoJob $job, ServerGameLogin $endpoint): string
     {
         return hash('sha256', json_encode([
@@ -135,6 +206,7 @@ final class AccountAutoSync
     {
         try {
             $owner = $this->owners[$job->user_id] ??= User::findOrFail($job->user_id);
+            NickPasswordCodes::checkJob($owner, $job);
             $this->categories[$owner->id][$job->category_id] ??= $this->service->category($owner, $job->category_id);
             $endpoint = $this->endpoints[$job->server_game_id] ??= $this->service->loginServer($job->server_game_id);
             if (AccountAutoService::TYPES[$job->category_id] === $job->capture_type
@@ -167,21 +239,14 @@ final class AccountAutoSync
     {
         $endpoint = $this->configuration($job);
         if (!$endpoint) return null;
+        $grant = $this->service->futureBoostGrant($job);
         $job->forceFill(['status' => 'processing', 'worker_instance' => $worker, 'claim_key' => $worker,
             'capture_key' => $this->service->captureKey($job, $endpoint), 'phase' => 'capture',
             'lease_token' => (string) Str::uuid(), 'lease_until' => now()->addMinutes(AccountAutoService::LEASE_MINUTES),
             'attempts' => $job->attempts + 1, 'error_code' => null, 'error_message' => null, 'progress_message' => 'Tool đã nhận acc.']);
-        $job->manifest = ['claimHash' => $this->fingerprint($job, $endpoint)];
+        $job->manifest = ['claimHash' => $this->fingerprint($job, $endpoint), ...$grant];
         $job->save();
-        return $this->claimData($job, $endpoint);
-    }
-
-    private function claimData(AccountAutoJob $job, ServerGameLogin $endpoint): array
-    {
-        return ['id' => $job->id, 'leaseToken' => $job->lease_token, 'username' => $job->account_name, 'password' => $job->account_password,
-            'categoryId' => $job->category_id, 'captureType' => $job->capture_type, 'futureChest' => $job->future_chest, 'phase' => $job->phase,
-            'server' => ['id' => $job->server_game_id, 'host' => $endpoint->ip, 'port' => (int) $endpoint->port,
-                'serverIndex' => $job->server_index, 'name' => $endpoint->name]];
+        return $this->service->claimData($job, $endpoint);
     }
 
     private function tryAssign(AccountAutoJob $job, string $worker): ?array
@@ -221,7 +286,7 @@ final class AccountAutoSync
                 $endpoint = $this->configuration($job);
                 if (!$endpoint) continue;
                 $job->update(['lease_until' => now()->addMinutes(AccountAutoService::LEASE_MINUTES)]);
-                $claim = $this->claimData($job, $endpoint);
+                $claim = $this->service->claimData($job, $endpoint);
             }
             $out[] = ['workerInstance' => $worker, ...$claim];
             if (count($out) >= $limit) return $out;

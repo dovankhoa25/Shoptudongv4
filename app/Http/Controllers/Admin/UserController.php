@@ -238,7 +238,7 @@ class UserController extends Controller
             ->get();
         $permissions = Permission::query()
             ->where('guard_name', 'web')
-            ->whereIn('name', AppPermission::values())
+            ->whereIn('name', array_diff(AppPermission::values(), [AppPermission::NickPasswordCodes->value]))
             ->select('id', 'name')
             ->orderBy('name')
             ->get();
@@ -256,7 +256,7 @@ class UserController extends Controller
             'all_permissions' => $permissions,
             'user_roles' => $user->roles()->pluck('roles.id'),
             'user_permissions' => $user->permissions()
-                ->whereIn('name', AppPermission::values())
+                ->whereIn('name', array_diff(AppPermission::values(), [AppPermission::NickPasswordCodes->value]))
                 ->pluck('permissions.id'),
         ]);
     }
@@ -277,7 +277,7 @@ class UserController extends Controller
                 Rule::exists('permissions', 'id')->where(
                     fn ($query) => $query
                         ->where('guard_name', 'web')
-                        ->whereIn('name', AppPermission::values()),
+                        ->whereIn('name', array_diff(AppPermission::values(), [AppPermission::NickPasswordCodes->value])),
                 ),
             ],
         ]);
@@ -289,7 +289,7 @@ class UserController extends Controller
                 ->filter(fn (Role $role) => User::roleLevelFor($role->name) < $actor->roleLevel())
                 ->pluck('id');
             $allowedPermissionIds = $actor->getAllPermissions()
-                ->whereIn('name', AppPermission::values())
+                ->whereIn('name', array_diff(AppPermission::values(), [AppPermission::NickPasswordCodes->value]))
                 ->pluck('id');
 
             abort_if(collect($data['roles'] ?? [])->diff($allowedRoleIds)->isNotEmpty(), 403, 'Bạn không thể cấp role cao hơn role của mình.');

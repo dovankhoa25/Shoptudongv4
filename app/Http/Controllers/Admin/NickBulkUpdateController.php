@@ -26,7 +26,8 @@ class NickBulkUpdateController extends Controller
             abort(403, 'Không có quyền lấy danh sách!');
         }
 
-        $query = Nick::query();
+        $query = Nick::query()->where(fn ($query) => $query->where('requires_handover', false)
+            ->orWhereNotIn('status', ['sold', 'return']));
 
         // Filter theo account_name pattern - FIX: xử lý array
         if ($request->filled('account_name_pattern')) {
@@ -193,7 +194,8 @@ class NickBulkUpdateController extends Controller
         try {
             DB::beginTransaction();
 
-            $query = Nick::query();
+            $query = Nick::query()->where(fn ($query) => $query->where('requires_handover', false)
+                ->orWhereNotIn('status', ['sold', 'return']));
 
             // Nếu có nick_ids cụ thể thì ưu tiên
             if (! empty($validated['nick_ids'])) {
@@ -247,7 +249,7 @@ class NickBulkUpdateController extends Controller
             $query->limit($limit);
 
             // Lấy các ID để update
-            $nickIds = $query->pluck('id')->toArray();
+            $nickIds = $query->lockForUpdate()->pluck('id')->toArray();
             $actualCount = count($nickIds);
 
             if ($actualCount === 0) {
@@ -322,7 +324,10 @@ class NickBulkUpdateController extends Controller
             }
 
             $oldStatus = $nick->status;
-            $nick->update(['status' => $validated['new_status']]);
+            if (!Nick::whereKey($nick->id)->where('status', $oldStatus)->update(['status' => $validated['new_status']])) {
+                return response()->json(['success' => false, 'message' => 'Tin đã thay đổi. Vui lòng tải lại.'], 409);
+            }
+            $nick->status = $validated['new_status'];
             ApiCache::clearGroups(['public:nick']);
 
             return response()->json([
@@ -361,7 +366,9 @@ class NickBulkUpdateController extends Controller
             $oldStatus = $nick->status;
             $newStatus = $nick->status === 'hide' ? 'not_sold' : 'hide';
 
-            $nick->update(['status' => $newStatus]);
+            if (!Nick::whereKey($nick->id)->where('status', $oldStatus)->update(['status' => $newStatus])) {
+                return back()->with('error', 'Tin đã thay đổi. Vui lòng tải lại.');
+            }
             ApiCache::clearGroups(['public:nick']);
 
             return redirect()->back();

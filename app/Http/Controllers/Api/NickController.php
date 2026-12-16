@@ -434,7 +434,16 @@ class NickController extends Controller
                     abort_if($order !== null, 409, 'Đơn đã tồn tại, vui lòng kiểm tra lịch sử mua.');
                     abort_if(bccomp((string) $buyer->balance, (string) $nick->price, 2) < 0, 400, 'Số dư không đủ');
                     // Fail before charging if credentials cannot be delivered.
-                    AccountEncrypt::decrypt($nick->account_password);
+                    $handover = \App\Services\NickHandover::start($nick);
+                    if (!$nick->requires_handover) {
+                        $password = AccountEncrypt::decrypt($nick->account_password);
+                        abort_if($password === '' || in_array($password, \App\Services\NickPasswordCodes::CODES, true)
+                            || \App\Services\NickPasswordCodes::isShared($seller->id, $password),
+                            409, 'Tin này cần shop kiểm tra thông tin bàn giao trước khi bán.');
+                    } else {
+                        abort_if(NickOrder::where('nick_id', $nick->id)->where('status', 'completed')->exists(),
+                            409, 'Nick đã có đơn mua.');
+                    }
                     if ($nick->game_account_id) {
                         $gameAccount = \App\Models\NroAccount::whereKey($nick->game_account_id)->lockForUpdate()->firstOrFail();
                         abort_if(DB::table('nro_worker_jobs')->where('account_id', $gameAccount->id)->whereIn('status', ['queued', 'processing', 'review'])->exists(), 409, 'Nick đang được kiểm tra thông tin. Vui lòng thử lại sau.');
@@ -457,14 +466,15 @@ class NickController extends Controller
                         metadata: ['source' => 'api', 'role' => 'seller', 'buyer_id' => $buyerId]);
                     $nick->update(['status' => 'sold']);
                     $order = NickOrder::create(['nick_id' => $nick->id, 'buyer_id' => $buyerId, 'seller_id' => $seller->id,
-                        'price' => $price, 'commission' => 0, 'status' => 'completed']);
+                        'price' => $price, 'commission' => 0, 'status' => 'completed', ...$handover]);
                 }
                 $balance = \App\Services\UserBalanceSnapshot::read($buyerId);
                 $orderId = $order->id;
                 return $result = [
                     'success' => true, 'message' => 'Mua nick thành công',
                     'nick' => ['id' => $nick->id, 'account' => $nick->account_name,
-                        'password' => AccountEncrypt::decrypt($nick->account_password), 'description' => $nick->description],
+                        'order_id' => $order->id, 'handover_status' => $order->handover_status,
+                        'password' => $order->buyerPassword($nick), 'description' => $nick->description],
                     'box' => ['id' => 0, 'name' => $nick->category->name ?? 'Nick Game'],
                     'transaction' => ['order_id' => $order->id, 'amount_paid' => $order->price,
                         'remaining_balance' => $balance['balance'], 'balance_revision' => $balance['balance_revision']],
@@ -488,6 +498,6 @@ class NickController extends Controller
         } catch (\Throwable $e) {
             Log::warning('Nick purchase cache invalidation failed', ['nick_id' => $productId, 'error' => $e->getMessage()]);
         }
-        return response()->json($result);
+        return response()->json($result)->header('Cache-Control', 'private, no-store');
     }
 }

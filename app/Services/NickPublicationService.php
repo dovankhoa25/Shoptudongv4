@@ -61,6 +61,7 @@ class NickPublicationService
 
     public function submit(User $user, array $data): NickPublication
     {
+        NickPasswordCodes::rejectShared($user->id, $data['account_password']);
         $hash = hash_hmac('sha256', json_encode($data, JSON_THROW_ON_ERROR), (string) config('app.key'));
         $publication = DB::transaction(function () use ($user, $data, $hash) {
             User::whereKey($user->id)->lockForUpdate()->firstOrFail();
@@ -149,6 +150,7 @@ class NickPublicationService
 
     private function assertNoLiveDuplicate(int $userId, int $categoryId, string $account): void
     {
+        NickHandover::ensureAvailable($userId, $account);
         if (Nick::withoutUserOwnedScope()->where('user_id', $userId)->where('category_id', $categoryId)
             ->where('account_name', $account)->where('status', 'not_sold')->exists()) {
             throw ValidationException::withMessages(['account_name' => 'Nick đã tồn tại trong danh sách đang bán.']);

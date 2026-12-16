@@ -2,7 +2,6 @@
 
 namespace App\Http\Resources\Api;
 
-use App\Helpers\AccountEncrypt;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -21,12 +20,14 @@ class NickOrderResource extends JsonResource
             'price'      => (int) $this->price,
             'commission' => (int) $this->commission,
             'status'     => $this->status,
+            'handover_status' => $this->handover_status,
             'created_at' => $this->created_at,
 
             'nick' => [
                 'id'           => $this->nick->id,
                 'account_name' => $this->nick->account_name,
-                'account_password' => AccountEncrypt::decrypt($this->nick->account_password),
+                'handover_status' => $this->handover_status,
+                'account_password' => $this->resource->buyerPassword($this->nick),
                 'price'        => (int) $this->nick->price,
                 'status'       => $this->nick->status,
                 'image_url'    => $this->nick->getFirstMediaUrl('images') ?? null,
