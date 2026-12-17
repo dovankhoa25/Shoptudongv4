@@ -37,6 +37,7 @@ enum Permission: string
     case AttributesManage = 'attributes.manage';
     case NicksView = 'nicks.view';
     case NicksCreate = 'nicks.create';
+    case NicksAutoBulk = 'nicks.auto.bulk';
     case NickPasswordCodes = 'nicks.password-codes';
     case NroAccountsView = 'nro-accounts.view';
     case NroAccountsManage = 'nro-accounts.manage';

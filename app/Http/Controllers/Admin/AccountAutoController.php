@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\{AccountAutoJob, Category, Server, ServerGameLogin, User};
+use App\Enums\Permission;
+use App\Services\AccountAutoBulk;
 use App\Services\AccountAutoService;
 use App\Services\NickPasswordCodes;
 use Illuminate\Http\Request;
@@ -39,6 +41,7 @@ class AccountAutoController extends Controller
             ->map(fn ($category) => ['id' => $category->id, 'name' => $category->name,
                 'capture_type' => AccountAutoService::TYPES[$category->id]]);
         return response()->json(['success' => true, 'data' => ['categories' => $categories,
+            'can_bulk_create' => !$user->isLocked() && ($user->hasRole('super-admin') || $user->can(Permission::NicksAutoBulk->value)),
             'can_use_password_codes' => $canUse, 'password_codes' => $canUse ? NickPasswordCodes::configured($user) : [],
             'password_codes_ready' => $canUse ? NickPasswordCodes::ready($user) : [],
             'loginServers' => ServerGameLogin::with('displayServer')->orderBy('id')->get()->map(fn ($server) => [
@@ -115,7 +118,10 @@ class AccountAutoController extends Controller
                 'lease_until', 'attempts', 'error_code', 'error_message', 'progress_message', 'nick_id', 'created_at', 'updated_at',
             ], page: $page, total: $total)->withQueryString();
             $categories = Category::whereIn('id', $jobs->pluck('category_id'))->pluck('name', 'id');
-            $jobs->through(fn ($job) => [...$job->toArray(), 'categoryName' => $categories[$job->category_id] ?? '']);
+            $creators = User::withTrashed()->whereIn('id', $jobs->pluck('user_id'))->get(['id', 'username'])->keyBy('id');
+            $jobs->through(fn ($job) => [...$job->toArray(), 'categoryName' => $categories[$job->category_id] ?? '',
+                'created_by' => isset($creators[$job->user_id])
+                    ? $creators[$job->user_id]->only(['id', 'username']) : null]);
 
             return response()->json(['success' => true, 'data' => $jobs, 'summary' => $summary])->header('Cache-Control', 'no-store');
         });
@@ -125,6 +131,21 @@ class AccountAutoController extends Controller
     {
         $job = $service->create($r->user(), $r->all());
         return response()->json(['success' => true, 'data' => $job->makeHidden(['snapshot', 'manifest'])], 201)->header('Cache-Control', 'no-store');
+    }
+
+    public function bulkPreview(Request $r, AccountAutoBulk $bulk)
+    {
+        // Bulk text contains credentials: always return JSON, including validation errors.
+        $r->headers->set('Accept', 'application/json');
+        return response()->json(['success' => true, 'data' => $bulk->preview($r->user(), $r->all())])
+            ->header('Cache-Control', 'no-store');
+    }
+
+    public function bulkStore(Request $r, AccountAutoBulk $bulk)
+    {
+        $r->headers->set('Accept', 'application/json');
+        return response()->json(['success' => true, 'data' => $bulk->create($r->user(), $r->all())], 201)
+            ->header('Cache-Control', 'no-store');
     }
 
     private function owned(Request $r, int $id): AccountAutoJob

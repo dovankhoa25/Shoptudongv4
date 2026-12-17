@@ -1,4 +1,5 @@
 const names: Record<string, string> = {
+    'nicks.auto.bulk': 'Đăng acc tự động hàng loạt',
     'nicks.password-codes': 'Sử dụng mã mật khẩu khi đăng nick tầm trung',
     'nicks.view': 'Xem danh sách nick', 'nicks.create': 'Đăng nick', 'nicks.manage': 'Quản lý nick (gồm sửa và xóa)',
     'nro-accounts.view': 'Xem acc game và dữ liệu kho', 'nro-accounts.manage': 'Thêm acc, sửa đăng nhập và quét dữ liệu',

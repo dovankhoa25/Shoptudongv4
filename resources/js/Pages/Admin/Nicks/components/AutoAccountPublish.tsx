@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { CircleCheck, Clock3, Layers3, LoaderCircle, LockKeyhole, RefreshCw, Search, UserRound } from 'lucide-react';
-import { Alert, Button, Card, Checkbox, Empty, Form, Grid, Input, InputNumber, Modal, Pagination, Popconfirm, Select, Space, Table, Tag, message, theme } from 'antd';
+import { Alert, Button, Card, Checkbox, Empty, Form, Grid, Input, InputNumber, Modal, Pagination, Popconfirm, Segmented, Select, Space, Table, Tag, message, theme } from 'antd';
 import { router } from '@inertiajs/react';
+import BulkAutoAccountPublish from './BulkAutoAccountPublish';
 
 export const accountAutoBase = '/admin/games/accounts/auto';
 export const captureLabels: Record<string, string> = {
@@ -12,6 +13,7 @@ export interface AutoCategory {
     id: number; name: string; capture_type: string;
 }
 export interface AutoConfig {
+    can_bulk_create?: boolean;
     can_use_password_codes?: boolean;
     password_codes?: string[];
     password_codes_ready?: string[];
@@ -21,6 +23,7 @@ export interface AutoConfig {
 }
 interface AutoJob {
     id: number; account_name: string; category_id: number; categoryName?: string;
+    user_id?: number; created_by?: { id: number; username: string | null } | null;
     price: number; description?: string | null; future_chest: boolean; status: string;
     error_code?: string | null; error_message?: string | null; progress_message?: string | null; message?: string | null;
     nick_id?: number | null; created_at?: string; updated_at?: string;
@@ -245,6 +248,8 @@ export default function AutoAccountPublish() {
     const [configError, setConfigError] = useState('');
     const [editing, setEditing] = useState<AutoJob | null>(null);
     const [locked, setLocked] = useState(false);
+    const [mode, setMode] = useState<'single' | 'bulk'>('single');
+    const [bulkLocked, setBulkLocked] = useState(false);
     const request = useRef<(Draft & { request_id: string }) | null>(null);
     const controller = useRef<AbortController>();
     const currentPage = useRef(1);
@@ -375,6 +380,7 @@ export default function AutoAccountPublish() {
     const renderAccount = (item: AutoJob) => <>
         <strong className="break-all">{item.account_name}</strong>
         <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">#{item.id}</span>
+        <div className="mt-1 break-all text-xs text-slate-500 dark:text-slate-400">User: {item.created_by?.username || (item.created_by?.id || item.user_id ? '#' + (item.created_by?.id || item.user_id) : '—')}</div>
     </>;
     const renderCategory = (item: AutoJob) => <>
         {item.categoryName || config.categories.find(c => c.id === item.category_id)?.name || `#${item.category_id}`}
@@ -414,11 +420,15 @@ export default function AutoAccountPublish() {
             description="Chọn danh mục và server đăng nhập. Kiểu chụp và server hiển thị trên tin sẽ được chọn tự động. Hành tinh và cải trang lấy theo dữ liệu game." />
         <Card title={<span className="whitespace-normal">Thêm acc đăng tự động</span>} loading={loading}
             extra={config.can_use_password_codes && <PasswordCodeSettings configured={config.password_codes ?? []} ready={config.password_codes_ready ?? []}
-                disabled={locked || busy !== null} onSaved={(codes, ready) => {
+                disabled={locked || bulkLocked || busy !== null} onSaved={(codes, ready) => {
                     setConfig(current => ({ ...current, password_codes: codes, password_codes_ready: ready }));
                     form.setFields([{ name: 'account_password', errors: [] }]);
                 }} />}>
             {configError && <Alert className="mb-4" type="warning" showIcon message={configError} />}
+            {config.can_bulk_create && <Segmented className="mb-4 max-w-full" value={mode}
+                disabled={locked || bulkLocked || busy !== null} onChange={value => setMode(value as 'single' | 'bulk')}
+                options={[{ value: 'single', label: 'Đăng từng acc' }, { value: 'bulk', label: 'Đăng hàng loạt' }]} />}
+            <div hidden={mode === 'bulk' && !!config.can_bulk_create}>
             <Form form={form} layout="vertical" initialValues={{ future_chest: false }} onFinish={submit}>
                 <CaptureFields config={config} disabled={locked} />
                 {locked && <Alert className="mb-4" type="warning" showIcon message="Đang giữ nguyên yêu cầu để kiểm tra kết quả, tránh đăng trùng." />}
@@ -427,6 +437,13 @@ export default function AutoAccountPublish() {
                     {locked ? 'Gửi lại cùng yêu cầu' : 'Xếp hàng đăng tự động'}
                 </Button>
             </Form>
+            </div>
+            {config.can_bulk_create && <div hidden={mode !== 'bulk'}>
+                <BulkAutoAccountPublish config={config} base={accountAutoBase}
+                    disabled={!!configError || locked || (busy !== null && busy !== 'bulk')}
+                    onBusyChange={value => setBusy(value ? 'bulk' : null)} onLockChange={setBulkLocked}
+                    onCreated={resetFilters} />
+            </div>}
         </Card>
         <Card size="small" title={<span className="whitespace-normal">Theo dõi đăng acc tự động</span>}
             extra={<Button size="small" icon={<RefreshCw size={13} />} loading={refreshing} disabled={busy !== null} onClick={() => void refresh()}>Làm mới</Button>}>

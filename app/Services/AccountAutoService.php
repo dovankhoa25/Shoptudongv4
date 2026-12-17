@@ -97,16 +97,21 @@ class AccountAutoService
                     && (int) $existing->server_game_id === (int) $v['server_game_id'] && (int) $existing->server_id === (int) $v['server_id'], 409, 'Mã yêu cầu đã dùng với nội dung khác.');
                 return $existing;
             }
-            NickHandover::ensureAvailable($user->id, $v['account_name'], $v['server_game_id']);
+            $this->assertAvailable($user, $v);
             $key = $this->activeKey($user, $v);
-            if (AccountAutoJob::where('active_key', $key)->exists())
-                throw ValidationException::withMessages(['account_name' => 'Acc này đang chờ xử lý. Hãy sửa hoặc đăng lại dòng đã có.']);
-            if (AccountAutoJob::where('user_id', $user->id)->where('server_game_id', $v['server_game_id'])->where('account_name', $v['account_name'])
-                ->where('status', 'published')->whereHas('nick', fn ($q) => $q->where('status', 'not_sold'))->exists())
-                throw ValidationException::withMessages(['account_name' => 'Acc này đã có tin đang bán.']);
             return AccountAutoJob::create([...Arr::except($v, ['request_id']), 'request_id' => $v['request_id'], 'user_id' => $user->id,
                 'status' => 'queued', 'active_key' => $key]);
         });
+    }
+
+    public function assertAvailable(User $user, array $v): void
+    {
+        NickHandover::ensureAvailable($user->id, $v['account_name'], $v['server_game_id']);
+        if (AccountAutoJob::where('active_key', $this->activeKey($user, $v))->exists())
+            throw ValidationException::withMessages(['account_name' => 'Acc này đang chờ xử lý. Hãy sửa hoặc đăng lại dòng đã có.']);
+        if (AccountAutoJob::where('user_id', $user->id)->where('server_game_id', $v['server_game_id'])->where('account_name', $v['account_name'])
+            ->where('status', 'published')->whereHas('nick', fn ($q) => $q->where('status', 'not_sold'))->exists())
+            throw ValidationException::withMessages(['account_name' => 'Acc này đã có tin đang bán.']);
     }
 
     public function expired(): void

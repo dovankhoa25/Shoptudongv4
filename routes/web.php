@@ -383,6 +383,10 @@ Route::prefix('admin')
                     Route::put('/auto/password-codes', [$controller, 'saveCode'])
                         ->middleware(Permission::middleware(Permission::NickPasswordCodes))->name('auto.password-codes');
                     Route::post('/auto', [$controller, 'store'])->name('auto.store');
+                    Route::post('/auto/bulk/preview', [$controller, 'bulkPreview'])
+                        ->middleware(Permission::middleware(Permission::NicksAutoBulk))->name('auto.bulk-preview');
+                    Route::post('/auto/bulk', [$controller, 'bulkStore'])
+                        ->middleware(Permission::middleware(Permission::NicksAutoBulk))->name('auto.bulk-store');
                     Route::patch('/auto/{id}', [$controller, 'update'])->whereNumber('id')->name('auto.update');
                     Route::post('/auto/{id}/retry', [$controller, 'retry'])->whereNumber('id')->name('auto.retry');
                 });
