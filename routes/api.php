@@ -86,6 +86,7 @@ Route::post('/broadcasting/auth', function (Request $request) {
 })->middleware(['auth:api', 'throttle:realtime-auth']);
 
 Route::middleware('throttle:public-read')->group(function (): void {
+    Route::get('/carot/pricing', [CarotRechargeController::class, 'pricing']);
     Route::get('/card-types', [CardTypeController::class, 'index']);
     Route::get('/game-types-with-categories', [CategoryController::class, 'index']);
     Route::get('/categories/{slug}/nicks', [NickController::class, 'getByCategory']);

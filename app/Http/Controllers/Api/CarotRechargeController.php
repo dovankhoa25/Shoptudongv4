@@ -30,6 +30,11 @@ class CarotRechargeController extends Controller
         1000000,
     ];
 
+    public function pricing(\App\Services\CarotPricing $pricing): JsonResponse
+    {
+        return response()->json(['data' => $pricing->data()])->header('Cache-Control', 'no-cache');
+    }
+
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
@@ -61,7 +66,8 @@ class CarotRechargeController extends Controller
             ], 422);
         }
 
-        $totalAmount = collect($items['data'])->sum('amount');
+        $items['data'] = app(\App\Services\CarotPricing::class)->quote($items['data'], $request->input('pricing_version'));
+        $totalAmount = collect($items['data'])->sum('charge_amount');
 
         $result = DB::transaction(function () use ($items, $user, $totalAmount) {
             $lockedUser = User::where('id', $user->id)
@@ -90,6 +96,7 @@ class CarotRechargeController extends Controller
                     'account_name' => $item['account_name'],
                     'server_id' => $item['server_id'],
                     'amount' => $item['amount'],
+                    'charge_amount' => $item['charge_amount'],
                     'carot' => $this->convertAmountToCarot($item['amount']),
                     'transaction_code' => $this->makeTransactionCode(),
                     'status' => CarotRecharge::STATUS_PENDING,
@@ -318,12 +325,11 @@ class CarotRechargeController extends Controller
         foreach ($this->statPeriods($recharge->created_at) as $type => $statDate) {
             foreach ([null, $recharge->user_id] as $userId) {
                 foreach ([null, $recharge->server_id] as $serverId) {
-                    $stat = CarotRechargeStatistic::firstOrCreate([
+                    $stat = CarotRechargeStatistic::whereDate('stat_date', $statDate)->firstOrCreate([
                         'type' => $type,
-                        'stat_date' => $statDate,
                         'user_id' => $userId,
                         'server_id' => $serverId,
-                    ]);
+                    ], ['stat_date' => $statDate]);
 
                     $stat->increment('total_transactions');
                 }

@@ -18,10 +18,12 @@ class UpdateCarotRechargeRequest extends FormRequest
             'transaction_code' => [
                 'nullable',
                 'string',
-                'max:255',
-                Rule::unique('carot_recharges', 'transaction_code')->ignore($this->route('id')),
+                'max:191',
+                Rule::unique('carot_recharges', 'provider_topup_id')->ignore($this->route('id')),
             ],
-            'message' => ['nullable', 'string'],
+            'provider_topup_id' => ['nullable', 'string', 'max:191', Rule::unique('carot_recharges', 'provider_topup_id')->ignore($this->route('id'))],
+            'provider_balance_after' => ['nullable', 'numeric', 'min:0', 'max:9999999999999999.99'],
+            'message' => ['nullable', 'string', 'max:4000'],
             'api_response' => ['nullable', 'array'],
         ];
     }

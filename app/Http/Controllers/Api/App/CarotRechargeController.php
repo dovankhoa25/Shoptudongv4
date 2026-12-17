@@ -4,7 +4,7 @@ namespace App\Http\Controllers\Api\App;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\App\UpdateCarotRechargeRequest;
-use App\Http\Resources\Api\CarotRechargeResource;
+use App\Http\Resources\Api\AppCarotRechargeResource as CarotRechargeResource;
 use App\Models\CarotRecharge;
 use App\Models\CarotRechargeStatistic;
 use App\Models\User;
@@ -34,6 +34,7 @@ class CarotRechargeController extends Controller
         return response()->json([
             'success' => true,
             'data' => CarotRechargeResource::collection($recharges)->resolve(),
+            'pricing' => app(\App\Services\CarotPricing::class)->data()['prices'],
         ]);
     }
 
@@ -43,6 +44,7 @@ class CarotRechargeController extends Controller
             return $this->unauthorizedResponse();
         }
 
+        try {
         $result = DB::transaction(function () use ($request, $id) {
             $recharge = CarotRecharge::where('id', $id)
                 ->lockForUpdate()
@@ -64,6 +66,12 @@ class CarotRechargeController extends Controller
                 'status_changed' => $oldStatus !== CarotRecharge::STATUS_SUCCESS,
             ];
         });
+        } catch (\Illuminate\Database\UniqueConstraintViolationException $error) {
+            $providerId = $request->input('provider_topup_id') ?: $request->input('transaction_code');
+            if ($providerId && CarotRecharge::where('provider_topup_id', $providerId)->whereKeyNot($id)->exists())
+                return response()->json(['success' => false, 'message' => 'ID TOPUP đã gắn với đơn khác. Cần đối chiếu trước khi cập nhật.'], 409);
+            throw $error;
+        }
 
         if (! $result['success']) {
             return $this->invalidStatusResponse($result['recharge']);
@@ -135,9 +143,9 @@ class CarotRechargeController extends Controller
         if ($result['refunded_balance'] !== null) {
             $this->realtime->balanceChanged(
                 userId: (int) $result['recharge']->user_id,
-                amount: (int) $result['recharge']->amount,
+                amount: $result['recharge']->chargedAmount(),
                 balance: (int) $result['refunded_balance'],
-                message: 'Đã hoàn '.number_format((int) $result['recharge']->amount).' VNĐ cho đơn nạp Carot thất bại.',
+                message: 'Đã hoàn '.number_format($result['recharge']->chargedAmount()).' VNĐ cho đơn nạp Carot thất bại.',
             );
         }
 
@@ -161,12 +169,12 @@ class CarotRechargeController extends Controller
         $oldStatus = $recharge->status;
 
         if ($oldStatus === $newStatus) {
-            $recharge->update($this->statusPayload($newStatus, $request, false));
+            $recharge->update($this->statusPayload($newStatus, $request, false, $recharge));
 
             return;
         }
 
-        $recharge->update($this->statusPayload($newStatus, $request));
+        $recharge->update($this->statusPayload($newStatus, $request, true, $recharge));
 
         $this->adjustStatistics($recharge, $oldStatus, $newStatus);
     }
@@ -174,20 +182,34 @@ class CarotRechargeController extends Controller
     private function statusPayload(
         string $status,
         UpdateCarotRechargeRequest $request,
-        bool $includeStatus = true
+        bool $includeStatus = true,
+        ?CarotRecharge $recharge = null
     ): array {
         $payload = [
             'message' => $request->message ?? $this->defaultMessage($status),
-            'api_response' => $request->api_response,
-            'processed_at' => now(),
+            'processed_at' => $recharge?->processed_at ?? now(),
         ];
+
+        if ($request->exists('api_response')) $payload['api_response'] = $request->api_response;
 
         if ($includeStatus) {
             $payload['status'] = $status;
         }
 
-        if ($status === CarotRecharge::STATUS_SUCCESS && $request->filled('transaction_code')) {
-            $payload['transaction_code'] = $request->transaction_code;
+        if ($status === CarotRecharge::STATUS_SUCCESS) {
+            // transaction_code is accepted only as an old-tool alias; shop order codes remain stable.
+            $id = $request->input('provider_topup_id') ?: $request->input('transaction_code');
+            if ($id !== null && $id !== '') {
+                $id = (string) $id;
+                abort_if($recharge?->provider_topup_id !== null && $recharge->provider_topup_id !== $id, 409, 'ID TOPUP đã xác nhận không được thay đổi.');
+                $payload['provider_topup_id'] = $id;
+            }
+            if ($request->input('provider_balance_after') !== null) {
+                $balance = number_format((float) $request->input('provider_balance_after'), 2, '.', '');
+                abort_if($recharge?->provider_balance_after !== null && $recharge->provider_balance_after !== $balance,
+                    409, 'Số dư sau nạp đã xác nhận không được thay đổi.');
+                $payload['provider_balance_after'] = $balance;
+            }
         }
 
         return $payload;
@@ -200,7 +222,7 @@ class CarotRechargeController extends Controller
             ->firstOrFail();
 
         $oldBalance = $user->balance;
-        $newBalance = $oldBalance + $recharge->amount;
+        $newBalance = $oldBalance + $recharge->chargedAmount();
 
         $user->update([
             'balance' => $newBalance,
@@ -209,7 +231,7 @@ class CarotRechargeController extends Controller
         TransactionService::log(
             userId: $user->id,
             type: 'carot_recharge_refund',
-            amount: $recharge->amount,
+            amount: $recharge->chargedAmount(),
             description: 'Hoan tien don nap carot that bai #'.$recharge->id,
             performedBy: null,
             related: $recharge,
@@ -232,16 +254,15 @@ class CarotRechargeController extends Controller
         foreach ($this->statPeriods($recharge) as $type => $statDate) {
             foreach ([null, $recharge->user_id] as $userId) {
                 foreach ([null, $recharge->server_id] as $serverId) {
-                    $stat = CarotRechargeStatistic::firstOrCreate([
+                    $stat = CarotRechargeStatistic::whereDate('stat_date', $statDate)->firstOrCreate([
                         'type' => $type,
-                        'stat_date' => $statDate,
                         'user_id' => $userId,
                         'server_id' => $serverId,
-                    ]);
+                    ], ['stat_date' => $statDate]);
 
                     if ($oldStatus === CarotRecharge::STATUS_SUCCESS) {
                         $stat->decrement('success_transactions');
-                        $stat->decrement('total_amount', $recharge->amount);
+                        $stat->decrement('total_amount', $recharge->chargedAmount());
                         $stat->decrement('total_carot', $recharge->carot);
                     }
 
@@ -251,7 +272,7 @@ class CarotRechargeController extends Controller
 
                     if ($newStatus === CarotRecharge::STATUS_SUCCESS) {
                         $stat->increment('success_transactions');
-                        $stat->increment('total_amount', $recharge->amount);
+                        $stat->increment('total_amount', $recharge->chargedAmount());
                         $stat->increment('total_carot', $recharge->carot);
                     }
 

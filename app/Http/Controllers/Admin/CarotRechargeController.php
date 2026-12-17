@@ -3,6 +3,8 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Enums\Permission;
+use App\Services\CarotPricing;
 use App\Http\Resources\Admin\CarotRechargeResource;
 use App\Http\Resources\Api\CarotRechargeStatisticResource;
 use App\Models\CarotRecharge;
@@ -30,6 +32,8 @@ class CarotRechargeController extends Controller
 
         return Inertia::render('Admin/CarotRecharges/Index', [
             'recharges' => CarotRechargeResource::collection($recharges),
+            'pricing' => app(CarotPricing::class)->data(),
+            'canManagePricing' => $request->user()->hasRole('super-admin') || $request->user()->can(Permission::CarotRechargesManage->value),
             'filters' => $request->only(['search', 'status', 'server_id', 'date_from', 'date_to']),
             'stats' => $this->getFilteredStats($request),
             'statistics' => [
@@ -39,6 +43,12 @@ class CarotRechargeController extends Controller
                 ),
             ],
         ]);
+    }
+
+    public function updatePricing(Request $request, CarotPricing $pricing)
+    {
+        $request->headers->set('Accept', 'application/json');
+        return response()->json(['success' => true, 'data' => $pricing->save($request->all())])->header('Cache-Control', 'no-store');
     }
 
     private function applyFilters($query, Request $request)
@@ -76,6 +86,8 @@ class CarotRechargeController extends Controller
             'failed_count' => (clone $baseQuery)->where('status', CarotRecharge::STATUS_FAILED)->count(),
             'cancelled_count' => (clone $baseQuery)->where('status', CarotRecharge::STATUS_CANCELLED)->count(),
             'total_amount' => (int) (clone $baseQuery)->sum('amount'),
+            'total_charged_amount' => (int) (clone $baseQuery)->sum(\Illuminate\Support\Facades\DB::raw('COALESCE(charge_amount, amount)')),
+            'success_charged_amount' => (int) (clone $baseQuery)->where('status', CarotRecharge::STATUS_SUCCESS)->sum(\Illuminate\Support\Facades\DB::raw('COALESCE(charge_amount, amount)')),
             'total_carot' => (int) (clone $baseQuery)->sum('carot'),
             'success_amount' => (int) (clone $baseQuery)->where('status', CarotRecharge::STATUS_SUCCESS)->sum('amount'),
             'success_carot' => (int) (clone $baseQuery)->where('status', CarotRecharge::STATUS_SUCCESS)->sum('carot'),

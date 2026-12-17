@@ -12,6 +12,9 @@ class CarotRechargeResource extends JsonResource
         return [
             'id' => $this->id,
             'transaction_code' => $this->transaction_code,
+            'provider_topup_id' => $this->providerTopupId(),
+            'charge_amount' => $this->chargedAmount(),
+            'provider_balance_after' => $this->provider_balance_after === null ? null : (float) $this->provider_balance_after,
             'user' => $this->user ? [
                 'id' => $this->user->id,
                 'username' => $this->user->username,

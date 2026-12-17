@@ -1,5 +1,6 @@
 // Admin/CarotRecharges/Index.tsx - Quản lý nạp Carot
 import React, { useMemo, useState } from 'react';
+import CarotPricingSettings, { CarotPricingData } from './CarotPricingSettings';
 import { router, usePage } from "@inertiajs/react";
 import AdminLayout from "@/Layouts/AdminLayout";
 import { PageProps, PaginatedData } from "@/types";
@@ -28,6 +29,9 @@ interface ICarotRecharge {
     server_id: number;
     server_name: string;
     amount: number;
+    charge_amount: number;
+    provider_topup_id: string | null;
+    provider_balance_after: number | null;
     carot: number;
     status: 'pending' | 'success' | 'failed' | 'cancelled';
     status_label: string;
@@ -76,6 +80,8 @@ interface CarotRechargeFilters {
 interface CarotRechargePageProps extends PageProps {
     recharges: PaginatedData<ICarotRecharge>;
     filters: CarotRechargeFilters;
+    pricing: CarotPricingData;
+    canManagePricing: boolean;
     stats: {
         total_recharges: number;
         pending_count: number;
@@ -83,6 +89,8 @@ interface CarotRechargePageProps extends PageProps {
         failed_count: number;
         cancelled_count: number;
         total_amount: number;
+        total_charged_amount: number;
+        success_charged_amount: number;
         total_carot: number;
         success_amount: number;
         success_carot: number;
@@ -98,7 +106,7 @@ interface CarotRechargePageProps extends PageProps {
 }
 
 export default function CarotRechargesPage() {
-    const { recharges, filters: serverFilters, stats, statistics } = usePage<CarotRechargePageProps>().props;
+    const { recharges, filters: serverFilters, stats, statistics, pricing, canManagePricing } = usePage<CarotRechargePageProps>().props;
     const toast = useToast();
 
     const {
@@ -193,6 +201,10 @@ export default function CarotRechargesPage() {
                 </span>
             )
         },
+        { key: 'provider_topup_id', title: 'ID TOPUP', width: 140, render: (value: string | null) => <span className="break-all font-mono text-xs">{value || '—'}</span> },
+        { key: 'provider_balance_after', title: 'Số dư đại lý sau nạp', width: 165, align: 'right',
+            render: (value: number | null) => value == null ? <span className="text-xs text-slate-400">Chưa có dữ liệu</span> : formatCurrency(Number(value)) },
+        { key: 'charge_amount', title: 'Khách đã trả', width: 140, align: 'right', render: (value: number) => formatCurrency(value) },
         {
             key: 'user',
             title: 'Người dùng',
@@ -244,7 +256,7 @@ export default function CarotRechargesPage() {
         },
         {
             key: 'amount',
-            title: 'Số tiền',
+            title: 'Mệnh giá',
             width: 150,
             align: 'right',
             sortable: true,
@@ -429,6 +441,7 @@ export default function CarotRechargesPage() {
 
     return (
         <>
+            {canManagePricing && pricing && <CarotPricingSettings pricing={pricing} />}
             {/* Statistics Cards */}
             <div className="mb-6">
                 <Row gutter={16}>
@@ -445,12 +458,13 @@ export default function CarotRechargesPage() {
                     <Col xs={24} sm={12} md={6}>
                         <Card className="border-l-4 border-emerald-500">
                             <Statistic
-                                title="Tổng tiền nạp"
+                                title="Tổng mệnh giá nạp"
                                 value={stats.total_amount}
                                 formatter={(val) => formatCurrency(Number(val))}
                             />
                             <div className="text-xs text-gray-500 mt-2">
                                 Thành công: {formatCurrency(stats.success_amount)}
+                                <div>Thu đơn thành công: {formatCurrency(stats.success_charged_amount)}</div>
                             </div>
                         </Card>
                     </Col>
@@ -574,6 +588,9 @@ export default function CarotRechargesPage() {
                                 <div className="text-slate-400 text-xs">Mã giao dịch</div>
                                 <div className="font-mono font-medium">{selectedRecharge.transaction_code || '—'}</div>
                             </div>
+                            <div><div className="text-slate-400 text-xs">ID TOPUP</div><div className="break-all font-mono">{selectedRecharge.provider_topup_id || 'Chưa có dữ liệu'}</div></div>
+                            <div><div className="text-slate-400 text-xs">Số dư đại lý sau nạp</div><div>{selectedRecharge.provider_balance_after == null ? 'Chưa có dữ liệu' : formatCurrency(Number(selectedRecharge.provider_balance_after))}</div></div>
+                            <div><div className="text-slate-400 text-xs">Khách đã trả</div><div>{formatCurrency(selectedRecharge.charge_amount)}</div></div>
                             <div>
                                 <div className="text-slate-400 text-xs">Trạng thái</div>
                                 <div className="font-medium">{selectedRecharge.status_label}</div>
@@ -591,7 +608,7 @@ export default function CarotRechargesPage() {
                                 <div className="font-medium">{selectedRecharge.server_name}</div>
                             </div>
                             <div>
-                                <div className="text-slate-400 text-xs">Số tiền</div>
+                                <div className="text-slate-400 text-xs">Mệnh giá</div>
                                 <div className="font-medium">{formatCurrency(selectedRecharge.amount)}</div>
                             </div>
                             <div>

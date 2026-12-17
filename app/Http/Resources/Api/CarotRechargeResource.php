@@ -12,6 +12,8 @@ class CarotRechargeResource extends JsonResource
         return [
             'id' => $this->id,
             'transaction_code' => $this->transaction_code,
+            'provider_topup_id' => $this->providerTopupId(),
+            'charged_amount' => ['value' => $this->chargedAmount(), 'formatted' => number_format($this->chargedAmount()).' VND'],
             'account' => [
                 'name' => $this->account_name,
                 'server_id' => $this->server_id,
@@ -29,8 +31,13 @@ class CarotRechargeResource extends JsonResource
                 'value' => $this->status,
                 'label' => $this->statusLabel(),
             ],
-            'message' => $this->message,
-            'api_response' => $this->api_response,
+            'message' => match ($this->status) {
+                'success' => 'Đã nạp Carot thành công.',
+                'failed' => 'Nạp Carot thất bại. Số tiền thanh toán đã được hoàn vào ví.',
+                'cancelled' => 'Đơn nạp Carot đã hủy.',
+                default => 'Yêu cầu nạp Carot đang chờ xử lý.',
+            },
+            'api_response' => null,
             'processed_at' => $this->processed_at?->toDateTimeString(),
             'created_at' => $this->created_at?->toDateTimeString(),
             'updated_at' => $this->updated_at?->toDateTimeString(),

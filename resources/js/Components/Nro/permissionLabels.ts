@@ -1,4 +1,5 @@
 const names: Record<string, string> = {
+    'carot-recharges.manage': 'Cấu hình giá nạp Carot',
     'nicks.auto.bulk': 'Đăng acc tự động hàng loạt',
     'nicks.password-codes': 'Sử dụng mã mật khẩu khi đăng nick tầm trung',
     'nicks.view': 'Xem danh sách nick', 'nicks.create': 'Đăng nick', 'nicks.manage': 'Quản lý nick (gồm sửa và xóa)',

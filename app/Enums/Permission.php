@@ -69,6 +69,7 @@ enum Permission: string
     case WithdrawalsCreate = 'withdrawals.create';
     case WithdrawalsProcess = 'withdrawals.process';
     case CarotRechargesView = 'carot-recharges.view';
+    case CarotRechargesManage = 'carot-recharges.manage';
 
     case RandomBoxesView = 'random-boxes.view';
     case RandomBoxesManage = 'random-boxes.manage';

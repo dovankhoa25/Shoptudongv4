@@ -28,6 +28,7 @@ class CarotRechargeRequest extends FormRequest
     {
         return [
             'type' => ['required', Rule::in(['one', 'list'])],
+            'pricing_version' => ['nullable', 'string', 'size:64'],
             'account_name' => ['required_if:type,one', 'string', 'max:255'],
             'server_id' => ['required_if:type,one', 'integer', 'min:1', 'max:100'],
             'amount' => ['required_if:type,one', 'integer', Rule::in(self::VALID_AMOUNTS)],

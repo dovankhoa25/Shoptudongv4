@@ -608,6 +608,8 @@ Route::prefix('admin')
 
         // nạp Carot qua API ngoài
         Route::prefix('carot-recharges')->name('carot-recharges.')->group(function () {
+            Route::put('/pricing', [CarotRechargeController::class, 'updatePricing'])
+                ->middleware(Permission::middleware(Permission::CarotRechargesManage))->name('pricing');
             Route::get('/', [CarotRechargeController::class, 'index'])
                 ->middleware(Permission::middleware(Permission::CarotRechargesView))
                 ->name('index');
