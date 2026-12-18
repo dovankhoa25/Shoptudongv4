@@ -7,7 +7,8 @@ use Illuminate\Support\Facades\DB;
 class CarotAttemptController extends Controller {
  public function show(Request $r,int $id) {
   $v=$r->validate(['providerKey'=>'required|string|size:64']);
-  CarotRecharge::findOrFail($id);
+  $order=CarotRecharge::findOrFail($id);
+  if(\App\Services\CarotManualResolution::wasResolved($order)) return \App\Services\CarotManualResolution::resolvedResponse($order);
   $row=DB::table('carot_tool_attempts')->where('order_id',$id)->first();
   abort_if($row && !hash_equals($row->provider_key,$v['providerKey']),409,'Đơn dùng tài khoản nhà cung cấp khác; hãy dùng lại tài khoản đã nạp.');
   return response()->json(['data'=>$row?json_decode($row->journal,true):null])->header('Cache-Control','no-store');
@@ -22,6 +23,7 @@ class CarotAttemptController extends Controller {
    'journal.ProviderBalanceAfter'=>'nullable|numeric|min:0|max:9999999999999999.99','journal.Message'=>'nullable|string|max:4000']);
   return DB::transaction(function()use($id,$v){
    $order=CarotRecharge::whereKey($id)->lockForUpdate()->firstOrFail();
+   if(\App\Services\CarotManualResolution::wasResolved($order)) return \App\Services\CarotManualResolution::resolvedResponse($order);
    abort_unless($order->status==='pending',409,'Đơn đã kết thúc.');
    $row=DB::table('carot_tool_attempts')->where('order_id',$id)->lockForUpdate()->first();
    abort_if($row && (!hash_equals($row->provider_key,$v['providerKey']) || $row->attempt_key!==$v['attemptKey']),409,'Lượt nạp đã thay đổi.');

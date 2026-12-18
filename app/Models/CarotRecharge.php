@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class CarotRecharge extends Model
 {
@@ -49,6 +50,11 @@ class CarotRecharge extends Model
     public function providerTopupId(): ?string
     {
         return $this->provider_topup_id ?? (ctype_digit((string) $this->transaction_code) ? (string) $this->transaction_code : null);
+    }
+
+    public function toolAttempt(): HasOne
+    {
+        return $this->hasOne(CarotToolAttempt::class, 'order_id');
     }
 
     public function user(): BelongsTo

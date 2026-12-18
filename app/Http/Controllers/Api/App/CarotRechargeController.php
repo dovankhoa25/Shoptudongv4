@@ -6,9 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\App\UpdateCarotRechargeRequest;
 use App\Http\Resources\Api\AppCarotRechargeResource as CarotRechargeResource;
 use App\Models\CarotRecharge;
-use App\Models\CarotRechargeStatistic;
-use App\Models\User;
-use App\Services\TransactionService;
+
+
+use App\Services\CarotManualResolution;
+use App\Services\CarotSettlement;
 use App\Services\UserRealtimeNotifier;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -24,6 +25,11 @@ class CarotRechargeController extends Controller
             return $this->unauthorizedResponse();
         }
 
+        $watch = $request->validate([
+            'watch_ids' => ['sometimes', 'array', 'list', 'max:100'],
+            'watch_ids.*' => ['required', 'integer', 'min:1', 'distinct'],
+        ]);
+        $watchIds = array_map('intval', $watch['watch_ids'] ?? []);
         $limit = min(100, max(1, (int) $request->get('limit', 20)));
 
         $recharges = CarotRecharge::where('status', CarotRecharge::STATUS_PENDING)
@@ -31,10 +37,25 @@ class CarotRechargeController extends Controller
             ->limit($limit)
             ->get();
 
+        // Reuse the regular pending poll to stop jobs resolved during a local cooldown.
+        // No audit/order lookup is performed when an older tool sends no watch list.
+        $adminResolutions = [];
+        if ($watchIds !== []) {
+            $adminResolutions = CarotRecharge::whereKey($watchIds)
+                ->whereIn('status', [CarotRecharge::STATUS_SUCCESS, CarotRecharge::STATUS_FAILED, CarotRecharge::STATUS_CANCELLED])
+                ->whereExists(function ($query) {
+                    $query->selectRaw('1')->from('audit_logs')
+                        ->whereColumn('audit_logs.target_id', 'carot_recharges.id')
+                        ->where('audit_logs.target_type', CarotRecharge::class)
+                        ->whereIn('audit_logs.action', ['carot.manual.complete', 'carot.manual.refund']);
+                })->orderBy('id')->get(['id', 'status', 'message', 'transaction_code', 'provider_topup_id', 'provider_balance_after'])
+                ->map(fn (CarotRecharge $order) => CarotManualResolution::resolvedData($order))->all();
+        }
         return response()->json([
             'success' => true,
             'data' => CarotRechargeResource::collection($recharges)->resolve(),
             'pricing' => app(\App\Services\CarotPricing::class)->data()['prices'],
+            'admin_resolutions' => $adminResolutions,
         ]);
     }
 
@@ -49,6 +70,10 @@ class CarotRechargeController extends Controller
             $recharge = CarotRecharge::where('id', $id)
                 ->lockForUpdate()
                 ->firstOrFail();
+
+            if (CarotManualResolution::wasResolved($recharge)) {
+                throw new \Illuminate\Http\Exceptions\HttpResponseException(CarotManualResolution::resolvedResponse($recharge));
+            }
 
             if (! $this->canUpdateToStatus($recharge, CarotRecharge::STATUS_SUCCESS)) {
                 return [
@@ -103,6 +128,10 @@ class CarotRechargeController extends Controller
             $recharge = CarotRecharge::where('id', $id)
                 ->lockForUpdate()
                 ->firstOrFail();
+
+            if (CarotManualResolution::wasResolved($recharge)) {
+                throw new \Illuminate\Http\Exceptions\HttpResponseException(CarotManualResolution::resolvedResponse($recharge));
+            }
 
             if (! $this->canUpdateToStatus($recharge, CarotRecharge::STATUS_FAILED)) {
                 return [
@@ -217,84 +246,13 @@ class CarotRechargeController extends Controller
 
     private function refundUser(CarotRecharge $recharge): int
     {
-        $user = User::where('id', $recharge->user_id)
-            ->lockForUpdate()
-            ->firstOrFail();
-
-        $oldBalance = $user->balance;
-        $newBalance = $oldBalance + $recharge->chargedAmount();
-
-        $user->update([
-            'balance' => $newBalance,
-        ]);
-
-        TransactionService::log(
-            userId: $user->id,
-            type: 'carot_recharge_refund',
-            amount: $recharge->chargedAmount(),
-            description: 'Hoan tien don nap carot that bai #'.$recharge->id,
-            performedBy: null,
-            related: $recharge,
-            relatedId: $recharge->id,
-            oldBalance: $oldBalance,
-            newBalance: $newBalance,
-            idempotencyKey: "carot-recharge-refund:{$recharge->id}",
-            metadata: [
-                'source' => 'app',
-                'status' => $recharge->status,
-                'transaction_code' => $recharge->transaction_code,
-            ],
-        );
-
-        return (int) $newBalance;
+        return app(CarotSettlement::class)->refund($recharge);
     }
 
     private function adjustStatistics(CarotRecharge $recharge, string $oldStatus, string $newStatus): void
     {
-        foreach ($this->statPeriods($recharge) as $type => $statDate) {
-            foreach ([null, $recharge->user_id] as $userId) {
-                foreach ([null, $recharge->server_id] as $serverId) {
-                    $stat = CarotRechargeStatistic::whereDate('stat_date', $statDate)->firstOrCreate([
-                        'type' => $type,
-                        'user_id' => $userId,
-                        'server_id' => $serverId,
-                    ], ['stat_date' => $statDate]);
-
-                    if ($oldStatus === CarotRecharge::STATUS_SUCCESS) {
-                        $stat->decrement('success_transactions');
-                        $stat->decrement('total_amount', $recharge->chargedAmount());
-                        $stat->decrement('total_carot', $recharge->carot);
-                    }
-
-                    if ($oldStatus === CarotRecharge::STATUS_FAILED) {
-                        $stat->decrement('failed_transactions');
-                    }
-
-                    if ($newStatus === CarotRecharge::STATUS_SUCCESS) {
-                        $stat->increment('success_transactions');
-                        $stat->increment('total_amount', $recharge->chargedAmount());
-                        $stat->increment('total_carot', $recharge->carot);
-                    }
-
-                    if ($newStatus === CarotRecharge::STATUS_FAILED) {
-                        $stat->increment('failed_transactions');
-                    }
-                }
-            }
-        }
+        app(CarotSettlement::class)->adjustStatistics($recharge, $oldStatus, $newStatus);
     }
-
-    private function statPeriods(CarotRecharge $recharge): array
-    {
-        $date = $recharge->created_at;
-
-        return [
-            CarotRechargeStatistic::TYPE_DAILY => $date->copy()->startOfDay()->toDateString(),
-            CarotRechargeStatistic::TYPE_MONTHLY => $date->copy()->startOfMonth()->toDateString(),
-            CarotRechargeStatistic::TYPE_YEARLY => $date->copy()->startOfYear()->toDateString(),
-        ];
-    }
-
     private function isAuthorizedApp(Request $request): bool
     {
         if ($request->attributes->get('unified_hmac_verified') === true) return true;

@@ -129,7 +129,7 @@ class AccountAutoController extends Controller
             'imageIds.*' => 'required|integer|min:1',
         ])];
         $v['imageIds'] ??= [];
-        $data = DB::transaction(function () use ($id, $service, $v) {
+        $data = $service->completeTransaction(function ($copies) use ($id, $service, $v) {
             $job = AccountAutoJob::whereKey($id)->lockForUpdate()->firstOrFail();
             $service->assertLease($job, $v, true);
             $hash = hash('sha256', json_encode(\Illuminate\Support\Arr::except($v, ['workerInstance', 'leaseToken']), JSON_THROW_ON_ERROR));
@@ -139,7 +139,7 @@ class AccountAutoController extends Controller
             }
             $service->assertLease($job, $v);
             if ($v['outcome'] === 'success') {
-                $service->publish($job, $v);
+                $service->publish($job, $v, $copies);
             } else {
                 $status = match ($v['outcome']) {
                     'network_exhausted' => 'waiting_retry', 'invalid_credentials', 'no_character' => 'rejected', default => 'failed',
@@ -154,7 +154,7 @@ class AccountAutoController extends Controller
             }
             $job->forceFill(['result_hash' => $hash, 'capture_key' => null, 'claim_key' => null])->save();
             return $service->receipt($job);
-        }, 3);
+        });
         return response()->json(['success' => true, 'data' => $data]);
     }
 

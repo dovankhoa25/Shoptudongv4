@@ -132,6 +132,7 @@ class AccountAutoService
 
     public function validateClaim(AccountAutoJob $job): object
     {
+        if ($job->image_refresh_nick_id) app(AccountAutoImageRefresh::class)->assertTarget($job);
         $owner = User::find($job->user_id);
         if (!$owner) throw ValidationException::withMessages(['account' => 'Người đăng không còn tồn tại.']);
         NickPasswordCodes::checkJob($owner, $job);
@@ -159,7 +160,7 @@ class AccountAutoService
     public function claimData(AccountAutoJob $job, object $endpoint): array
     {
         return ['id' => $job->id, 'leaseToken' => $job->lease_token, 'username' => $job->account_name, 'password' => $job->account_password,
-            'categoryId' => $job->category_id, 'captureType' => $job->capture_type, 'futureChest' => $job->future_chest, 'phase' => $job->phase,
+            'imageRefreshNickId' => $job->image_refresh_nick_id ? (int) $job->image_refresh_nick_id : null, 'expectedCharacterId' => (int) ($job->expected_character_id ?? 0), 'categoryId' => $job->category_id, 'captureType' => $job->capture_type, 'futureChest' => $job->future_chest, 'phase' => $job->phase,
             'allowFutureBoost' => $job->future_chest && $job->capture_type === 'mid' && ($job->manifest['allowFutureBoost'] ?? false) === true,
             'server' => ['id' => $job->server_game_id, 'host' => $endpoint->ip, 'port' => (int) $endpoint->port,
                 'serverIndex' => $job->server_index, 'name' => $endpoint->name]];
@@ -191,7 +192,7 @@ class AccountAutoService
 
     public function receipt(AccountAutoJob $job): array
     {
-        return ['id' => $job->id, 'status' => $job->status, 'phase' => $job->phase, 'nickId' => $job->nick_id,
+        return ['id' => $job->id, 'status' => $job->status, 'phase' => $job->phase, 'nickId' => $job->nick_id, 'imageRefreshNickId' => $job->image_refresh_nick_id ? (int) $job->image_refresh_nick_id : null,
             'imageBatchVersion' => 1, 'imageBatchMaxBytes' => AccountAutoImages::limit(),
             'errorCode' => $job->error_code, 'errorMessage' => $job->error_message];
     }
@@ -233,7 +234,25 @@ class AccountAutoService
         return [$uploads, $images];
     }
 
-    public function publish(AccountAutoJob $job, array $v): Nick
+    /** Track image replacements through the final job save, including transaction retries. */
+    public function completeTransaction(\Closure $complete): array
+    {
+        $copies = collect();
+        try {
+            return DB::transaction(function () use ($complete, &$copies) {
+                if ($copies->isNotEmpty()) {
+                    AccountAutoImageRefresh::discardUncommitted($copies);
+                    $copies = collect();
+                }
+                return $complete($copies);
+            }, 3);
+        } catch (\Throwable $error) {
+            AccountAutoImageRefresh::discardUncommitted($copies);
+            throw $error;
+        }
+    }
+
+    public function publish(AccountAutoJob $job, array $v, \Illuminate\Support\Collection $copies): Nick
     {
         $owner = User::findOrFail($job->user_id);
         NickPasswordCodes::checkJob($owner, $job);
@@ -242,6 +261,7 @@ class AccountAutoService
         abort_unless(self::TYPES[$category->id] === $job->capture_type && (int) $endpoint->server_id === (int) $job->server_id,
             422, 'Kiểu chụp hoặc liên kết server đã thay đổi. Yêu cầu đăng lại.');
         NickHandover::ensureAvailable($owner->id, $job->account_name, $job->server_game_id);
+        if ($job->image_refresh_nick_id) return app(AccountAutoImageRefresh::class)->publish($job, $v, $copies);
         [$uploads, $images] = $this->validateSuccess($job, $v);
         abort_if(Nick::withoutUserOwnedScope()->where('user_id', $job->user_id)->where('category_id', $job->category_id)
             ->where('account_name', $job->account_name)->where('status', 'not_sold')

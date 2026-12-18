@@ -115,7 +115,7 @@ class AccountAutoController extends Controller
             $jobs = $query->latest('id')->paginate($perPage, [
                 'id', 'user_id', 'request_id', 'category_id', 'account_name', 'price', 'description', 'capture_type',
                 'future_chest', 'server_game_id', 'server_id', 'server_index', 'status', 'phase', 'worker_instance',
-                'lease_until', 'attempts', 'error_code', 'error_message', 'progress_message', 'nick_id', 'created_at', 'updated_at',
+                'lease_until', 'attempts', 'error_code', 'error_message', 'progress_message', 'nick_id', 'image_refresh_nick_id', 'created_at', 'updated_at',
             ], page: $page, total: $total)->withQueryString();
             $categories = Category::whereIn('id', $jobs->pluck('category_id'))->pluck('name', 'id');
             $creators = User::withTrashed()->whereIn('id', $jobs->pluck('user_id'))->get(['id', 'username'])->keyBy('id');
@@ -148,6 +148,17 @@ class AccountAutoController extends Controller
             ->header('Cache-Control', 'no-store');
     }
 
+    public function refreshImagesPreview(Request $r, \App\Services\AccountAutoImageRefresh $refresh)
+    {
+        $r->headers->set('Accept', 'application/json');
+        return response()->json(['success' => true, 'data' => $refresh->preview($r->user(), $r->all())])->header('Cache-Control', 'no-store');
+    }
+
+    public function refreshImages(Request $r, \App\Services\AccountAutoImageRefresh $refresh)
+    {
+        $r->headers->set('Accept', 'application/json');
+        return response()->json(['success' => true, 'data' => $refresh->create($r->user(), $r->all())], 201)->header('Cache-Control', 'no-store');
+    }
     private function owned(Request $r, int $id): AccountAutoJob
     {
         return AccountAutoJob::whereKey($id)->when(!$r->user()->canViewAllAdminData(), fn ($q) => $q->where('user_id', $r->user()->id))
@@ -158,6 +169,7 @@ class AccountAutoController extends Controller
     {
         $result = DB::transaction(function () use ($r, $id, $service) {
             $job = $this->owned($r, $id);
+            abort_if($job->image_refresh_nick_id, 409, 'Lượt chụp lại chỉ cập nhật ảnh; không sửa thông tin acc tại đây.');
             abort_if(in_array($job->status, ['published', 'processing'], true), 409, 'Không sửa acc đã đăng hoặc đang xử lý.');
             $owner = User::findOrFail($job->user_id);
             User::whereKey($owner->id)->lockForUpdate()->firstOrFail();
@@ -188,6 +200,13 @@ class AccountAutoController extends Controller
         $result = DB::transaction(function () use ($r, $id, $service) {
             $job = $this->owned($r, $id);
             abort_if(in_array($job->status, ['published', 'processing'], true), 409, 'Acc đã đăng hoặc vẫn đang được xử lý.');
+            if ($job->image_refresh_nick_id) {
+                $refresh = app(\App\Services\AccountAutoImageRefresh::class);
+                // Match purchase's Nick -> user lock order, then re-read the current
+                // credential without changing this job's target or expected character.
+                $refresh->assertTarget($job, true);
+                $job->account_password = $refresh->retryPassword($r->user(), $job);
+            }
             $owner = User::findOrFail($job->user_id);
             User::whereKey($owner->id)->lockForUpdate()->firstOrFail();
             $v = $service->input($owner, [...Arr::only($job->getAttributes(), ['account_name', 'price', 'description', 'category_id', 'future_chest', 'server_game_id'])], true);
@@ -199,7 +218,7 @@ class AccountAutoController extends Controller
                 'phase' => 'capture', 'error_code' => null, 'error_message' => null,
                 'progress_message' => null, 'lease_token' => null, 'worker_instance' => null, 'lease_until' => null,
                 'result_hash' => null, 'snapshot' => null,
-                'manifest' => $v['future_chest'] && $v['capture_type'] === 'mid' ? ['manualFutureRetry' => true] : null])->save();
+                'manifest' => $job->image_refresh_nick_id ? ['autoCaptureRecovery' => true] : ($v['future_chest'] && $v['capture_type'] === 'mid' ? ['manualFutureRetry' => true] : null)])->save();
             return $job;
         });
         return response()->json(['success' => true, 'data' => $result->makeHidden(['snapshot', 'manifest'])])->header('Cache-Control', 'no-store');

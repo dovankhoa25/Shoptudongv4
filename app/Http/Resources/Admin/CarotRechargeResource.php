@@ -27,6 +27,7 @@ class CarotRechargeResource extends JsonResource
             'carot' => (int) $this->carot,
             'status' => $this->status,
             'status_label' => $this->statusLabel(),
+            'reconciliation' => \App\Services\CarotManualResolution::context($this->resource),
             'message' => $this->message,
             'api_response' => $this->api_response,
             'processed_at' => $this->processed_at?->toDateTimeString(),
@@ -40,7 +41,7 @@ class CarotRechargeResource extends JsonResource
         return match ($this->status) {
             'pending' => 'Đang chờ xử lý',
             'success' => 'Thành công',
-            'failed' => 'Thất bại',
+            'failed' => 'Thất bại · Đã hoàn tiền',
             'cancelled' => 'Đã hủy',
             default => 'Không xác định',
         };

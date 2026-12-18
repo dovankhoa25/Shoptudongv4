@@ -17,13 +17,15 @@ final class AccountAutoSync
     private array $owners = [];
     private array $categories = [];
     private array $endpoints = [];
+    private array $pausedServerIds = [];
 
     public function __construct(private readonly AccountAutoService $service) {}
 
-    public function run(string $instance, int $limit, array $active, int $captureRetryVersion = 0): array
+    public function run(string $instance, int $limit, array $active, int $captureRetryVersion = 0, array $pausedServers = []): array
     {
-        return DB::transaction(function () use ($instance, $limit, $active, $captureRetryVersion) {
+        return DB::transaction(function () use ($instance, $limit, $active, $captureRetryVersion, $pausedServers) {
             $this->verifyMachine($instance);
+            $this->pausedServerIds = $this->resolvePausedServers($pausedServers);
 
             $active = array_column($active, null, 'id');
             $ids = array_map('intval', array_keys($active));
@@ -46,6 +48,7 @@ final class AccountAutoSync
     // Opt-in for tools that keep retrying transient captures. Old clients keep
     // their existing manual-review behavior and terminal receipts.
     private const TRANSIENT_CAPTURE_PREFIXES = [
+        'Ảnh game trống hoặc chưa vẽ được nội dung.',
         'Game yêu cầu chờ đăng nhập rồi đóng kết nối.',
         'Game đóng kết nối trong lúc chờ đăng nhập lại.',
         'Game yêu cầu chờ đăng nhập hơn 300 giây.',
@@ -61,7 +64,9 @@ final class AccountAutoSync
     private function recoveryDue(AccountAutoJob $job): bool
     {
         if (!Str::startsWith((string) $job->error_message, self::TRANSIENT_CAPTURE_PREFIXES) || !$job->updated_at) return false;
-        $seconds = 60;
+        $blankImage = Str::startsWith((string) $job->error_message, 'Ảnh game trống hoặc chưa vẽ được nội dung.');
+        if ($blankImage && !in_array($job->error_code, ['failed', 'capture_failed'], true)) return false;
+        $seconds = $blankImage ? 120 : 60;
         foreach (['retryAfterSeconds', 'loginWaitSeconds'] as $field) {
             $stored = $job->manifest[$field] ?? null;
             if (is_int($stored) || is_string($stored) && ctype_digit($stored)) {
@@ -90,7 +95,8 @@ final class AccountAutoSync
                         $query->orWhereRaw("error_message LIKE ? ESCAPE '!'", [$pattern]);
                     }
                 })
-                ->where('phase', 'capture')->whereNull('nick_id')
+                ->where(fn ($phase) => $phase->where('phase', 'capture')->orWhere(fn ($upload) =>
+                    $upload->where('phase', 'upload')->where('error_message', 'like', 'Ảnh game trống hoặc chưa vẽ được nội dung.%')))->whereNull('nick_id')
                 ->whereNotNull('active_key')->where('active_key', '<>', '')
                 ->whereNotNull('worker_instance')->whereNotNull('lease_token')
                 ->whereNull('claim_key')->whereNull('capture_key')
@@ -102,7 +108,7 @@ final class AccountAutoSync
                 $job = AccountAutoJob::whereKey($id)->lockForUpdate()->first();
                 if (!$job || !in_array($job->status, ['waiting_retry', 'failed'], true)
                     || !in_array($job->error_code, ['capture_failed', 'network_exhausted', 'failed'], true)
-                    || $job->phase !== 'capture' || $job->nick_id !== null || !$job->active_key
+                    || !($job->phase === 'capture' || $job->phase === 'upload' && Str::startsWith((string) $job->error_message, 'Ảnh game trống hoặc chưa vẽ được nội dung.')) || $job->nick_id !== null || !$job->active_key
                     || !$job->worker_instance || !$job->lease_token || $job->claim_key !== null || $job->capture_key !== null
                     || !$this->recoveryDue($job)) continue;
                 // Validate the original claim fingerprint before clearing its receipt.
@@ -131,6 +137,7 @@ final class AccountAutoSync
     {
         return DB::transaction(function () use ($instance, $id, $credentials) {
             $this->verifyMachine($instance);
+
             $job = AccountAutoJob::whereKey($id)->lockForUpdate()->firstOrFail();
             abort_unless($this->renew($instance, $job, [...$credentials, 'phase' => 'upload']),
                 409, 'Lượt tải ảnh đã thay đổi hoặc không còn quyền đăng.');
@@ -199,12 +206,21 @@ final class AccountAutoSync
             $job->account_name, $job->getRawOriginal('account_password'), $job->description, (int) $job->price,
             (int) $job->category_id, $job->capture_type, $job->future_chest, (int) $job->server_game_id,
             $this->service->captureKey($job, $endpoint), (int) $job->server_id,
+            ...($job->image_refresh_nick_id ? [(int) $job->image_refresh_nick_id, (int) $job->expected_character_id] : []),
         ], JSON_THROW_ON_ERROR));
     }
 
     private function configuration(AccountAutoJob $job): ?ServerGameLogin
     {
         try {
+            if ($job->image_refresh_nick_id) {
+                try { app(AccountAutoImageRefresh::class)->assertTarget($job); }
+                catch (\Symfony\Component\HttpKernel\Exception\HttpException|ModelNotFoundException $error) {
+                    $job->update(['status' => 'failed', 'capture_key' => null, 'claim_key' => null, 'active_key' => null,
+                        'error_code' => 'image_refresh_unavailable', 'error_message' => 'Tin đích không còn đủ điều kiện chụp lại ảnh.']);
+                    return null;
+                }
+            }
             $owner = $this->owners[$job->user_id] ??= User::findOrFail($job->user_id);
             NickPasswordCodes::checkJob($owner, $job);
             $this->categories[$owner->id][$job->category_id] ??= $this->service->category($owner, $job->category_id);
@@ -261,12 +277,27 @@ final class AccountAutoSync
         }
     }
 
+    /** Pause claims for login endpoints, including aliases sharing one IP/port. */
+    private function resolvePausedServers(array $pauses): array
+    {
+        $endpoints = [];
+        foreach ($pauses as $pause) {
+            if (\Illuminate\Support\Carbon::parse($pause['until'])->lte(now())) continue;
+            $host = strtolower(rtrim(trim($pause['host']), '.'));
+            $endpoints[$host.':'.(int) $pause['port']] = true;
+        }
+        if (!$endpoints) return [];
+        return ServerGameLogin::query()->whereIn('port', array_unique(array_column($pauses, 'port')))
+            ->get(['id', 'ip', 'port'])
+            ->filter(fn ($server) => isset($endpoints[strtolower(rtrim(trim((string) $server->ip), '.')).':'.(int) $server->port]))
+            ->pluck('id')->map(fn ($id) => (int) $id)->all();
+    }
     private function available(string $instance, int $limit, array $active): array
     {
         $out = [];
         // A lost sync response must replay the same capture with the same lease.
         // Uploads remain journal-owned, never return their credentials as new work.
-        $unseen = AccountAutoJob::where('phase', 'capture')
+        $unseen = AccountAutoJob::where('phase', 'capture')->whereNotIn('server_game_id', $this->pausedServerIds)
             ->where(fn ($q) => $q->where('status', 'processing')->orWhere(fn ($retry) =>
                 $retry->where('status', 'waiting_retry')->where('error_code', 'worker_timeout')))
             ->whereNotIn('id', $active)->orderBy('id')->get(['id', 'worker_instance']);
@@ -294,7 +325,7 @@ final class AccountAutoSync
 
         $after = 0;
         do {
-            $ids = AccountAutoJob::where('status', 'queued')->whereNotIn('id', $active)
+            $ids = AccountAutoJob::where('status', 'queued')->whereNotIn('server_game_id', $this->pausedServerIds)->whereNotIn('id', $active)
                 ->where('id', '>', $after)->orderBy('id')->limit(100)->pluck('id');
             foreach ($ids as $id) {
                 $after = $id;

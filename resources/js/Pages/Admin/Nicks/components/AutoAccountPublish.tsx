@@ -4,6 +4,7 @@ import { CircleCheck, Clock3, Layers3, LoaderCircle, LockKeyhole, RefreshCw, Sea
 import { Alert, Button, Card, Checkbox, Empty, Form, Grid, Input, InputNumber, Modal, Pagination, Popconfirm, Segmented, Select, Space, Table, Tag, message, theme } from 'antd';
 import { router } from '@inertiajs/react';
 import BulkAutoAccountPublish from './BulkAutoAccountPublish';
+import AutoImageRefreshModal from './AutoImageRefreshModal';
 
 export const accountAutoBase = '/admin/games/accounts/auto';
 export const captureLabels: Record<string, string> = {
@@ -26,7 +27,7 @@ interface AutoJob {
     user_id?: number; created_by?: { id: number; username: string | null } | null;
     price: number; description?: string | null; future_chest: boolean; status: string;
     error_code?: string | null; error_message?: string | null; progress_message?: string | null; message?: string | null;
-    nick_id?: number | null; created_at?: string; updated_at?: string;
+    nick_id?: number | null; image_refresh_nick_id?: number | null; created_at?: string; updated_at?: string;
     server_game_id?: number | null; server_id?: number | null; server_index?: number | null;
 }
 interface AutoPage { data: AutoJob[]; current_page: number; total: number; per_page: number; last_page: number; }
@@ -247,6 +248,7 @@ export default function AutoAccountPublish() {
     const [loadError, setLoadError] = useState('');
     const [configError, setConfigError] = useState('');
     const [editing, setEditing] = useState<AutoJob | null>(null);
+    const [imageRefresh, setImageRefresh] = useState<number | 'bulk' | null>(null);
     const [locked, setLocked] = useState(false);
     const [mode, setMode] = useState<'single' | 'bulk'>('single');
     const [bulkLocked, setBulkLocked] = useState(false);
@@ -397,6 +399,7 @@ export default function AutoAccountPublish() {
         const details = item.error_message || failures[item.error_code || ''] || item.progress_message || item.message || item.error_code;
         return <>
             <Tag color={statuses[item.status]?.color || 'default'}>{statuses[item.status]?.label || item.status}</Tag>
+            {item.image_refresh_nick_id && <div className="text-xs text-blue-600 dark:text-blue-300">Chụp lại ảnh tin #{item.image_refresh_nick_id}</div>}
             {item.future_chest && <span className="text-xs text-slate-500 dark:text-slate-400">Có chọn rương tương lai</span>}
             {details && <div className="mt-1 max-w-sm break-words text-sm text-slate-600 dark:text-slate-300">{details}</div>}
             {item.status === 'rejected' && <div className="mt-1 text-xs text-red-600 dark:text-red-400">Chưa hiển thị trên shop</div>}
@@ -404,18 +407,19 @@ export default function AutoAccountPublish() {
     };
     const renderActions = (item: AutoJob) => {
         if (editableStates.includes(item.status)) return <Space wrap>
-            <Button disabled={busy !== null} onClick={() => startEdit(item)}>Sửa thông tin</Button>
+            {!item.image_refresh_nick_id && <Button disabled={busy !== null} onClick={() => startEdit(item)}>Sửa thông tin</Button>}
             <Popconfirm title="Đăng lại acc này?" okText="Đăng lại" cancelText="Hủy" onConfirm={() => retry(item)}
-                description={<div className="max-w-52">{item.future_chest ? 'Khi đi tương lai, tool dùng 1 ngọc xanh hoặc hồng để tăng tốc, kể cả ngọc cuối cùng. Nếu hết cả hai loại, tool chờ miễn phí.' : 'Tool sẽ kiểm tra đăng nhập và chụp bộ ảnh mới.'}</div>}>
+                description={<div className="max-w-52">{item.image_refresh_nick_id ? 'Chụp lại ảnh vào đúng tin cũ. Lượt này không cấp thêm quyền dùng ngọc tăng tốc.' : item.future_chest ? 'Khi đi tương lai, tool dùng 1 ngọc xanh hoặc hồng để tăng tốc, kể cả ngọc cuối cùng. Nếu hết cả hai loại, tool chờ miễn phí.' : 'Tool sẽ kiểm tra đăng nhập và chụp bộ ảnh mới.'}</div>}>
                 <Button loading={busy === item.id} disabled={busy !== null}>Đăng lại</Button>
             </Popconfirm>
         </Space>;
-        if (item.status === 'published' && item.nick_id) return <Button
-            onClick={() => router.visit('/admin/games/accounts', { data: { search: item.nick_id } })}>Xem tin #{item.nick_id}</Button>;
+        if (item.status === 'published' && item.nick_id) return <Space wrap><Button onClick={() => setImageRefresh(item.nick_id!)}>Chụp lại ảnh</Button><Button
+            onClick={() => router.visit('/admin/games/accounts', { data: { search: item.nick_id } })}>Xem tin #{item.nick_id}</Button></Space>;
         return null;
     };
 
     return <div className="space-y-5">
+        {imageRefresh !== null && <AutoImageRefreshModal initialId={typeof imageRefresh === 'number' ? imageRefresh : undefined} onClose={() => setImageRefresh(null)} onCreated={resetFilters} />}
         <Alert type="info" showIcon message="web_auto tự đăng nhập, chụp ảnh và đăng bán theo danh mục."
             description="Chọn danh mục và server đăng nhập. Kiểu chụp và server hiển thị trên tin sẽ được chọn tự động. Hành tinh và cải trang lấy theo dữ liệu game." />
         <Card title={<span className="whitespace-normal">Thêm acc đăng tự động</span>} loading={loading}
@@ -446,7 +450,7 @@ export default function AutoAccountPublish() {
             </div>}
         </Card>
         <Card size="small" title={<span className="whitespace-normal">Theo dõi đăng acc tự động</span>}
-            extra={<Button size="small" icon={<RefreshCw size={13} />} loading={refreshing} disabled={busy !== null} onClick={() => void refresh()}>Làm mới</Button>}>
+            extra={<Space wrap>{config.can_bulk_create && <Button size="small" disabled={busy !== null} onClick={() => setImageRefresh('bulk')}>Chụp lại ảnh theo ID tin</Button>}<Button size="small" icon={<RefreshCw size={13} />} loading={refreshing} disabled={busy !== null} onClick={() => void refresh()}>Làm mới</Button></Space>}>
             {loadError && <Alert className="mb-4" type="warning" showIcon message={loadError} />}
             <div className="mb-3 grid grid-cols-2 gap-2 lg:grid-cols-[minmax(12rem,2fr)_1fr_1fr_auto]">
                 <Input className="col-span-2 lg:col-auto" allowClear prefix={<Search size={15} className="text-slate-400" />}

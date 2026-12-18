@@ -387,6 +387,8 @@ Route::prefix('admin')
                         ->middleware(Permission::middleware(Permission::NicksAutoBulk))->name('auto.bulk-preview');
                     Route::post('/auto/bulk', [$controller, 'bulkStore'])
                         ->middleware(Permission::middleware(Permission::NicksAutoBulk))->name('auto.bulk-store');
+                    Route::post('/auto/refresh-images/preview', [$controller, 'refreshImagesPreview'])->name('auto.refresh-images-preview');
+                    Route::post('/auto/refresh-images', [$controller, 'refreshImages'])->name('auto.refresh-images');
                     Route::patch('/auto/{id}', [$controller, 'update'])->whereNumber('id')->name('auto.update');
                     Route::post('/auto/{id}/retry', [$controller, 'retry'])->whereNumber('id')->name('auto.retry');
                 });
@@ -608,6 +610,8 @@ Route::prefix('admin')
 
         // nạp Carot qua API ngoài
         Route::prefix('carot-recharges')->name('carot-recharges.')->group(function () {
+            Route::post('/{id}/resolve', [CarotRechargeController::class, 'resolve'])
+                ->whereNumber('id')->middleware(Permission::middleware(Permission::CarotRechargesManage))->name('resolve');
             Route::put('/pricing', [CarotRechargeController::class, 'updatePricing'])
                 ->middleware(Permission::middleware(Permission::CarotRechargesManage))->name('pricing');
             Route::get('/', [CarotRechargeController::class, 'index'])

@@ -29,7 +29,7 @@ final class NickHandoverAutomation
         abort_unless($nick->requires_handover && $nick->status === 'sold'
             && (int) $nick->category_id === 1 && (int) $nick->user_id === (int) $order->seller_id,
             409, 'Đơn không thuộc luồng bàn giao mã mật khẩu.');
-        $job = AccountAutoJob::where('nick_id', $nick->id)->where('user_id', $order->seller_id)
+        $job = AccountAutoJob::where('nick_id', $nick->id)->whereNull('image_refresh_nick_id')->where('user_id', $order->seller_id)
             ->where('account_name', $nick->account_name)->where('category_id', 1)->where('status', 'published')->first();
         abort_unless($job && in_array($job->password_code, NickPasswordCodes::CODES, true)
             && (int) ($job->snapshot['id'] ?? 0) > 0, 409, 'Thiếu dữ liệu gốc của acc đã bán.');

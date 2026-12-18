@@ -14,7 +14,13 @@ use Tests\TestCase;
 
 class AccountAutoTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase { refreshDatabase as private isolatedRefresh; }
+    public function refreshDatabase(): void
+    {
+        if (config('database.default') !== 'sqlite' || config('database.connections.sqlite.database') !== ':memory:')
+            throw new \LogicException('AccountAutoTest only permits SQLite :memory:.');
+        $this->isolatedRefresh();
+    }
     private User $seller;
     private Category $category;
     private string $secret = 'account-auto-test-hmac-secret-at-least-32-characters';
@@ -30,6 +36,7 @@ class AccountAutoTest extends TestCase
         config(['trading_v3.enabled' => true, 'trading_v3.hmac_secret' => $this->secret,
             'trading_v3.tool_id' => 'nro-trading-v3', 'media-library.disk_name' => 'public']);
         Storage::fake('nick-staging'); Storage::fake('public');
+        \Illuminate\Support\Facades\Bus::fake([\App\Jobs\CleanupRefreshedNickImages::class]);
         foreach (['nicks.create', 'nicks.manage', 'categories.manage'] as $permission) Permission::findOrCreate($permission, 'web');
         Role::findOrCreate('ctv', 'web');
         $this->seller = User::factory()->create();
@@ -1596,4 +1603,304 @@ class AccountAutoTest extends TestCase
         $this->assertSame(1, $busy->fresh()->attempts);
     }
 
+    public function test_server_pause_keeps_accounts_queued_until_the_twenty_minute_deadline(): void
+    {
+        $this->freezeTime();
+        $job = $this->enqueue();
+        $instance = $this->activateCaptureSync();
+        $paused = [['host' => 'FIXTURE.INVALID.', 'port' => 14445, 'until' => now()->addMinutes(20)->toIso8601String()]];
+        $this->captureRecoverySync($instance, 1, ['pausedServers' => $paused])->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->assertSame('queued', $job->fresh()->status);
+        $this->assertSame(0, $job->fresh()->attempts);
+        $this->travel(1199)->seconds();
+        $this->captureRecoverySync($instance, 1, ['pausedServers' => $paused])->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->travel(1)->seconds();
+        $claim = $this->captureRecoverySync($instance, 1, ['pausedServers' => $paused])->assertOk()->json('data.jobs.0');
+        $this->assertSame($job->id, $claim['id']);
+        $this->assertSame(1, $job->fresh()->attempts);
+    }
+
+    public function test_server_pause_covers_endpoint_aliases_but_allows_other_ports(): void
+    {
+        $original = $this->enqueue();
+        $display = $original->server_id;
+        $aliasId = (int) DB::table('server_game_login')->max('id') + 1;
+        DB::table('server_game_login')->insert(['id' => $aliasId, 'name' => 'Alias fixture', 'ip' => 'fixture.invalid', 'port' => '14445', 'server_id' => $display]);
+        $alias = $this->enqueue(['account_name' => 'paused-alias', 'server_game_id' => $aliasId]);
+        $otherId = $aliasId + 1;
+        DB::table('server_game_login')->insert(['id' => $otherId, 'name' => 'Other port fixture', 'ip' => 'fixture.invalid', 'port' => '14446', 'server_id' => $display]);
+        $other = $this->enqueue(['account_name' => 'other-port', 'server_game_id' => $otherId]);
+        $instance = $this->activateCaptureSync();
+        $claim = $this->captureRecoverySync($instance, 3, ['pausedServers' => [
+            ['host' => 'fixture.invalid', 'port' => 14445, 'until' => now()->addMinutes(20)->toIso8601String()],
+        ]])->assertOk()->assertJsonCount(1, 'data.jobs')->json('data.jobs.0');
+        $this->assertSame($other->id, $claim['id']);
+        $this->assertSame('queued', $original->fresh()->status);
+        $this->assertSame('queued', $alias->fresh()->status);
+    }
+
+    public function test_server_pause_renews_active_capture_without_replaying_it_as_new_work(): void
+    {
+        $job = $this->enqueue();
+        $instance = $this->activateCaptureSync();
+        $claim = $this->captureSync($instance, 1)->assertOk()->json('data.jobs.0');
+        $queued = $this->enqueue(['account_name' => 'wait-after-active']);
+        $pause = [['host' => 'fixture.invalid', 'port' => 14445, 'until' => now()->addMinutes(20)->toIso8601String()]];
+        $this->captureRecoverySync($instance, 2, ['active' => [$this->activeCapture($claim)], 'pausedServers' => $pause])
+            ->assertOk()->assertJsonPath('data.inactive', [])->assertJsonCount(0, 'data.jobs');
+        $this->assertSame($claim['leaseToken'], $job->fresh()->lease_token);
+        $this->assertSame('processing', $job->fresh()->status);
+        $this->assertSame('queued', $queued->fresh()->status);
+        $this->captureRecoverySync($instance, 2, ['pausedServers' => $pause])->assertOk()->assertJsonCount(0, 'data.jobs');
+    }
+
+    public function test_server_pause_payload_is_bounded_and_unknown_endpoints_do_not_stop_the_queue(): void
+    {
+        $job = $this->enqueue();
+        $instance = $this->activateCaptureSync();
+        $pause = ['host' => 'unknown.invalid', 'port' => 14445, 'until' => now()->addMinutes(20)->toIso8601String()];
+        foreach ([array_fill(0, 101, $pause), [['host' => 'bad/path', 'port' => 14445, 'until' => $pause['until']]],
+            [['host' => 'fixture.invalid', 'port' => 0, 'until' => $pause['until']]],
+            [['host' => 'fixture.invalid', 'port' => 14445, 'until' => 'not-a-date']]] as $invalid) {
+            $this->captureRecoverySync($instance, 1, ['pausedServers' => $invalid])->assertUnprocessable();
+        }
+        $claim = $this->captureRecoverySync($instance, 1, ['pausedServers' => [$pause]])->assertOk()->json('data.jobs.0');
+        $this->assertSame($job->id, $claim['id']);
+    }
+    private function publishedRefreshFixture(array $override = []): array
+    {
+        $job = $this->enqueue($override); $claim = $this->claim(); $image = $this->upload($claim);
+        $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', $this->success($claim, [$image]))->assertOk();
+        return [$job->fresh(), Nick::withoutUserOwnedScope()->findOrFail($job->fresh()->nick_id)];
+    }
+
+    public function test_image_refresh_keeps_same_nick_and_replaces_only_its_gallery_after_complete(): void
+    {
+        [$original, $nick] = $this->publishedRefreshFixture();
+        $before = $nick->getAttributes(); $old = $nick->getMedia('images')->first();
+        $payload = ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]];
+        $this->postJson($this->web.'/refresh-images/preview', $payload)->assertOk()->assertJsonPath('data.eligible_count', 1);
+        $created = $this->postJson($this->web.'/refresh-images', $payload)->assertCreated()->json('data.jobs.0');
+        $job = AccountAutoJob::findOrFail($created['id']);
+        $this->assertSame($nick->id, $job->image_refresh_nick_id);
+        $this->assertSame(99, $job->expected_character_id);
+        $this->assertSame('published', $original->fresh()->status);
+        $this->assertSame($old->id, $nick->fresh()->getMedia('images')->first()->id);
+        $this->postJson($this->web.'/refresh-images', $payload)->assertCreated()->assertJsonPath('data.replayed', true);
+        $this->assertDatabaseCount('account_auto_jobs', 2);
+        $instance = $this->activateCaptureSync();
+        $claim = $this->captureSync($instance, 1)->assertOk()->assertJsonPath('data.jobs.0.expectedCharacterId', 99)
+            ->assertJsonPath('data.jobs.0.imageRefreshNickId', $nick->id)->json('data.jobs.0');
+        $this->worker = $claim['workerInstance']; $image = $this->upload($claim);
+        $body = $this->success($claim, [$image]);
+        $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', $body)->assertUnprocessable();
+        $this->assertSame($before, $nick->fresh()->getAttributes());
+        $body['manifest']['frameQualityVersion'] = 1; $body['manifest']['frameQualityVerified'] = true;
+        foreach ([1, 2] as $_) $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', $body)
+            ->assertOk()->assertJsonPath('data.nickId', $nick->id)->assertJsonPath('data.imageRefreshNickId', $nick->id);
+        $current = $nick->fresh();
+        $this->assertSame(1, $current->getMedia('images')->count());
+        $this->assertNotSame($old->id, $current->getMedia('images')->first()->id);
+        $this->assertNotSame($before['image'], $current->image);
+        foreach (array_diff(array_keys($before), ['image', 'updated_at']) as $key) $this->assertSame($before[$key], $current->getRawOriginal($key), $key);
+        $this->assertSame($original->getAttributes(), $original->fresh()->getAttributes());
+        $this->assertDatabaseCount('nicks', 1);
+        $this->assertSame($nick->id, $job->fresh()->nick_id);
+    }
+
+    public function test_image_refresh_rejects_wrong_character_and_sold_target_without_changing_gallery(): void
+    {
+        [$original, $nick] = $this->publishedRefreshFixture(); $before = $nick->getAttributes();
+        $jobId = $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])
+            ->assertCreated()->json('data.jobs.0.id');
+        $claim = $this->claim(); $image = $this->upload($claim); $body = $this->success($claim, [$image]);
+        $body['manifest']['frameQualityVersion'] = 1; $body['manifest']['frameQualityVerified'] = true;
+        $body['snapshot']['id'] = $body['manifest']['characterId'] = 100;
+        $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', $body)->assertUnprocessable();
+        $this->assertSame($before, $nick->fresh()->getAttributes());
+        $nick->update(['status' => 'sold']);
+        $body['snapshot']['id'] = $body['manifest']['characterId'] = 99;
+        $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', $body)->assertConflict();
+        $this->assertSame($before['image'], $nick->fresh()->image);
+        $this->assertDatabaseCount('nicks', 1);
+    }
+
+    public function test_image_refresh_preview_skips_unavailable_and_unowned_ids_and_binds_batch_receipt(): void
+    {
+        [$source, $nick] = $this->publishedRefreshFixture();
+        $unknown = $nick->id + 9000;
+        $this->postJson($this->web.'/refresh-images/preview', ['nick_ids' => [$nick->id, $unknown]])->assertForbidden();
+        Permission::findOrCreate('nicks.auto.bulk', 'web'); $this->seller->givePermissionTo('nicks.auto.bulk');
+        $this->postJson($this->web.'/refresh-images/preview', ['nick_ids' => [$nick->id, $unknown]])->assertOk()
+            ->assertJsonPath('data.eligible_count', 1)->assertJsonPath('data.rows.1.eligible', false);
+        $other = User::factory()->create(); $other->assignRole('ctv')->givePermissionTo('nicks.create');
+        $this->actingAs($other)->postJson($this->web.'/refresh-images/preview', ['nick_ids' => [$nick->id]])->assertOk()
+            ->assertJsonPath('data.eligible_count', 0)->assertDontSee($nick->account_name);
+        $this->actingAs($this->seller);
+        $request = (string) Str::uuid();
+        $this->postJson($this->web.'/refresh-images', ['request_id' => $request, 'nick_ids' => [$nick->id]])->assertCreated();
+        $this->postJson($this->web.'/refresh-images', ['request_id' => $request, 'nick_ids' => [$unknown]])->assertConflict();
+        $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])->assertConflict();
+        $this->postJson($this->web.'/refresh-images/preview', ['nick_ids' => array_fill(0, 201, $nick->id)])->assertUnprocessable();
+        $this->assertDatabaseCount('account_auto_jobs', 2);
+    }
+
+    public function test_image_refresh_recovers_encrypted_code_secret_without_exposing_it(): void
+    {
+        $this->enableCodes();
+        [$source, $nick] = $this->publishedRefreshFixture(['account_password' => 'null1']);
+        $response = $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])
+            ->assertCreated()->assertDontSee('private fixture');
+        $job = AccountAutoJob::findOrFail($response->json('data.jobs.0.id'));
+        $this->assertSame(' private fixture ', $job->account_password);
+        $this->assertSame('null1', $job->password_code);
+        $this->assertNotSame(' private fixture ', $job->getRawOriginal('account_password'));
+        $this->assertSame($source->handover_login_password, $job->account_password);
+        $this->assertSame('', \App\Helpers\AccountEncrypt::decrypt($nick->account_password));
+    }
+
+    public function test_blank_legacy_upload_only_recovers_with_explicit_prefix_and_capability_after_120_seconds(): void
+    {
+        $this->freezeTime(); $job = $this->enqueue(['future_chest' => true]); $instance = $this->activateCaptureSync();
+        $claim = $this->captureSync($instance, 1)->assertOk()->json('data.jobs.0');
+        $this->assertTrue($claim['allowFutureBoost']);
+        $this->worker = $claim['workerInstance']; $this->upload($claim);
+        $body = [...$this->lease($claim), 'outcome' => 'failed', 'message' => 'Ảnh game trống hoặc chưa vẽ được nội dung. Tự chụp lại.'];
+        $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', $body)->assertOk();
+        $this->assertSame('upload', $job->fresh()->phase);
+        $this->travel(119)->seconds();
+        $this->captureRecoverySync($instance, 1)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->travel(1)->seconds();
+        $this->captureSync($instance, 1)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $new = $this->captureRecoverySync($instance, 1)->assertOk()->json('data.jobs.0');
+        $this->assertSame($job->id, $new['id']);
+        $this->assertNotSame($claim['leaseToken'], $new['leaseToken']);
+        $this->assertSame('capture', $job->fresh()->phase);
+        $this->assertFalse($new['allowFutureBoost']);
+        $this->assertTrue($job->fresh()->manifest['autoCaptureRecovery']);
+    }
+
+    public function test_other_upload_failure_is_not_automatically_retried_as_blank_image(): void
+    {
+        $job = $this->enqueue(); $instance = $this->activateCaptureSync();
+        $claim = $this->captureSync($instance, 1)->assertOk()->json('data.jobs.0'); $this->worker = $claim['workerInstance'];
+        $this->upload($claim);
+        $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', [...$this->lease($claim), 'outcome' => 'failed', 'message' => 'Lỗi tải ảnh khác.'])->assertOk();
+        $this->travel(121)->seconds();
+        $this->captureRecoverySync($instance, 1)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->assertSame('failed', $job->fresh()->status);
+    }
+    public function test_image_refresh_removes_new_files_on_later_failure_and_keeps_old_gallery(): void
+    {
+        [$source, $nick] = $this->publishedRefreshFixture();
+        $old = $nick->getMedia('images')->first(); $oldPath = $old->getPathRelativeToRoot();
+        $jobId = $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])
+            ->assertCreated()->json('data.jobs.0.id');
+        $claim = $this->claim(); $image = $this->upload($claim); $body = $this->success($claim, [$image]);
+        $body['manifest']['frameQualityVersion'] = 1; $body['manifest']['frameQualityVerified'] = true;
+        $beforeFiles = Storage::disk('public')->allFiles();
+        AccountAutoJob::saving(function ($row) {
+            if ($row->image_refresh_nick_id && $row->status === 'published') throw new \RuntimeException('fixture save failure after media copy');
+        });
+        $this->withoutExceptionHandling();
+        try {
+            $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', $body);
+            $this->fail('Expected the injected job save failure.');
+        } catch (\RuntimeException $error) {
+            $this->assertSame('fixture save failure after media copy', $error->getMessage());
+        }
+        $this->assertSame($beforeFiles, Storage::disk('public')->allFiles());
+        Storage::disk('public')->assertExists($oldPath);
+        $this->assertSame($old->id, $nick->fresh()->getMedia('images')->first()->id);
+        $this->assertSame('processing', AccountAutoJob::findOrFail($jobId)->status);
+        $this->assertDatabaseCount('nicks', 1);
+    }
+
+    public function test_image_refresh_sold_before_sync_is_never_assigned(): void
+    {
+        [$source, $nick] = $this->publishedRefreshFixture();
+        $jobId = $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])
+            ->assertCreated()->json('data.jobs.0.id');
+        $oldImage = $nick->image; $nick->update(['status' => 'sold']);
+        $instance = $this->activateCaptureSync();
+        $this->captureSync($instance, 1)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $job = AccountAutoJob::findOrFail($jobId);
+        $this->assertSame('failed', $job->status); $this->assertSame('image_refresh_unavailable', $job->error_code);
+        $this->assertNull($job->active_key); $this->assertNull($job->capture_key);
+        $this->assertSame($oldImage, $nick->fresh()->image);
+    }
+    public function test_blank_upload_with_network_exhausted_code_is_not_reclassified_as_capture_failure(): void
+    {
+        $job = $this->enqueue(); $instance = $this->activateCaptureSync();
+        $claim = $this->captureSync($instance, 1)->assertOk()->json('data.jobs.0'); $this->worker = $claim['workerInstance'];
+        $this->upload($claim);
+        $this->signed('POST', $this->api.'/jobs/'.$job->id.'/complete', [...$this->lease($claim), 'outcome' => 'network_exhausted',
+            'message' => 'Ảnh game trống hoặc chưa vẽ được nội dung.'])->assertOk();
+        $this->travel(121)->seconds();
+        $this->captureRecoverySync($instance, 1)->assertOk()->assertJsonCount(0, 'data.jobs');
+        $this->assertSame('waiting_retry', $job->fresh()->status);
+    }
+    public function test_image_refresh_cleanup_keeps_cached_old_urls_for_15_minutes_and_only_deletes_exact_retired_media(): void
+    {
+        $this->freezeTime();
+        [$source, $nick] = $this->publishedRefreshFixture();
+        $old = $nick->getMedia('images')->first(); $oldPath = $old->getPathRelativeToRoot();
+        $jobId = $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])
+            ->assertCreated()->json('data.jobs.0.id');
+        $claim = $this->claim(); $image = $this->upload($claim); $body = $this->success($claim, [$image]);
+        $body['manifest']['frameQualityVersion'] = 1; $body['manifest']['frameQualityVerified'] = true;
+        \Illuminate\Support\Facades\Bus::fake([\App\Jobs\CleanupRefreshedNickImages::class]);
+        $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', $body)->assertOk();
+        $fresh = $nick->fresh()->getMedia('images')->first(); $newPath = $fresh->getPathRelativeToRoot();
+        Storage::disk('public')->assertExists($oldPath); Storage::disk('public')->assertExists($newPath);
+        \Illuminate\Support\Facades\Bus::assertDispatched(\App\Jobs\CleanupRefreshedNickImages::class,
+            fn ($job) => $job->nickId === $nick->id && $job->mediaIds === [$old->id]
+                && $job->notBefore === now()->addMinutes(15)->timestamp && $job->connection === 'nick-media');
+        $cleanup = new \App\Jobs\CleanupRefreshedNickImages($nick->id, [$old->id, $fresh->id, $image], now()->addMinutes(15)->timestamp);
+        $cleanup->handle(); Storage::disk('public')->assertExists($oldPath);
+        $this->travel(899)->seconds(); $cleanup->handle(); Storage::disk('public')->assertExists($oldPath);
+        $this->travel(1)->seconds(); $cleanup->handle(); Storage::disk('public')->assertMissing($oldPath);
+        Storage::disk('public')->assertExists($newPath);
+        $this->assertNotNull(Media::find($image));
+        $this->assertSame($fresh->id, $nick->fresh()->getMedia('images')->first()->id);
+        $cleanup->handle(); Storage::disk('public')->assertExists($newPath);
+    }
+
+    public function test_image_refresh_cleanup_queue_outage_does_not_fail_publication_or_delete_old_files(): void
+    {
+        [$source, $nick] = $this->publishedRefreshFixture();
+        $oldPath = $nick->getMedia('images')->first()->getPathRelativeToRoot();
+        $jobId = $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])
+            ->assertCreated()->json('data.jobs.0.id');
+        $claim = $this->claim(); $image = $this->upload($claim); $body = $this->success($claim, [$image]);
+        $body['manifest']['frameQualityVersion'] = 1; $body['manifest']['frameQualityVerified'] = true;
+        \Illuminate\Support\Facades\Bus::partialMock()->shouldReceive('dispatch')->once()->andThrow(new \RuntimeException('fixture queue unavailable'));
+        $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', $body)->assertOk()->assertJsonPath('data.nickId', $nick->id);
+        Storage::disk('public')->assertExists($oldPath);
+        $this->assertSame('published', AccountAutoJob::findOrFail($jobId)->status);
+        $this->assertSame(1, $nick->fresh()->getMedia('images')->count());
+    }
+    public function test_image_refresh_retry_reloads_current_encrypted_nick_password_and_keeps_target_and_character(): void
+    {
+        [$source, $nick] = $this->publishedRefreshFixture();
+        $jobId = $this->postJson($this->web.'/refresh-images', ['request_id' => (string) Str::uuid(), 'nick_ids' => [$nick->id]])
+            ->assertCreated()->json('data.jobs.0.id');
+        $claim = $this->claim();
+        $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', [...$this->lease($claim), 'outcome' => 'invalid_credentials'])->assertOk();
+        $newPassword = ' corrected fixture password ';
+        $nick->update(['account_password' => \App\Helpers\AccountEncrypt::encrypt($newPassword)]);
+        $this->postJson($this->web.'/'.$jobId.'/retry')->assertOk()->assertDontSee($newPassword);
+        $refreshed = AccountAutoJob::findOrFail($jobId);
+        $this->assertSame($newPassword, $refreshed->account_password);
+        $this->assertNotSame($newPassword, $refreshed->getRawOriginal('account_password'));
+        $this->assertSame($nick->id, $refreshed->image_refresh_nick_id); $this->assertSame(99, $refreshed->expected_character_id);
+        $newClaim = $this->claim();
+        $this->assertSame($newPassword, $newClaim['password']);
+        $this->assertSame($nick->id, $newClaim['imageRefreshNickId']); $this->assertSame(99, $newClaim['expectedCharacterId']);
+        $this->signed('POST', $this->api.'/jobs/'.$jobId.'/complete', [...$this->lease($newClaim), 'outcome' => 'failed'])->assertOk();
+        $nick->update(['status' => 'sold']);
+        $this->postJson($this->web.'/'.$jobId.'/retry')->assertConflict();
+        $this->assertSame('failed', AccountAutoJob::findOrFail($jobId)->status);
+        $this->assertDatabaseCount('account_auto_jobs', 2);
+    }
 }

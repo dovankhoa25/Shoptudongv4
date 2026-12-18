@@ -39,7 +39,7 @@ final class NickHandover
 
     private static function capture(Nick $nick): ?AccountAutoJob
     {
-        return AccountAutoJob::where('nick_id', $nick->id)->where('status', 'published')
+        return AccountAutoJob::where('nick_id', $nick->id)->whereNull('image_refresh_nick_id')->where('status', 'published')
             ->where('user_id', $nick->user_id)->where('account_name', $nick->account_name)
             ->where('category_id', $nick->category_id)->first();
     }

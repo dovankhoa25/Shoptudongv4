@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Enums\Permission;
 use App\Services\CarotPricing;
+use App\Services\CarotManualResolution;
+use App\Services\UserRealtimeNotifier;
 use App\Http\Resources\Admin\CarotRechargeResource;
 use App\Http\Resources\Api\CarotRechargeStatisticResource;
 use App\Models\CarotRecharge;
@@ -17,7 +19,7 @@ class CarotRechargeController extends Controller
 {
     public function index(Request $request)
     {
-        $query = CarotRecharge::with('user:id,username,email');
+        $query = CarotRecharge::with(['user:id,username,email', 'toolAttempt']);
 
         $this->applyFilters($query, $request);
 
@@ -49,6 +51,35 @@ class CarotRechargeController extends Controller
     {
         $request->headers->set('Accept', 'application/json');
         return response()->json(['success' => true, 'data' => $pricing->save($request->all())])->header('Cache-Control', 'no-store');
+    }
+
+    public function resolve(Request $request, int $id, CarotManualResolution $resolution, UserRealtimeNotifier $realtime)
+    {
+        $request->headers->set('Accept', 'application/json');
+        abort_unless($request->user()?->hasRole('super-admin') || $request->user()?->can(Permission::CarotRechargesManage->value), 403);
+        $request->merge(['message' => trim((string) $request->input('message', ''))]);
+        $values = $request->validate([
+            'action' => 'required|in:complete,refund',
+            'message' => 'required|string|min:5|max:1000',
+            'provider_checked' => 'required|accepted',
+            'provider_topup_id' => ['nullable', 'prohibited_unless:action,complete', 'string', 'max:191', 'regex:/^[0-9]+$/'],
+            'provider_balance_after' => 'nullable|prohibited_unless:action,complete|numeric|min:0|max:9999999999999999.99|decimal:0,2',
+        ]);
+        try {
+            $result = $resolution->resolve($id, $request->user(), $values, $request->ip(), $request->userAgent());
+        } catch (\Illuminate\Database\UniqueConstraintViolationException $error) {
+            return response()->json(['success' => false, 'message' => 'ID TOPUP đã gắn với đơn khác. Cần đối chiếu trước khi cập nhật.'], 409);
+        }
+        $order = $result['recharge'];
+        if (!$result['replayed']) {
+            $realtime->orderStatus((int) $order->user_id, 'carot', (int) $order->id, $order->status);
+            if ($result['refunded_balance'] !== null) {
+                $realtime->balanceChanged((int) $order->user_id, $order->chargedAmount(), (int) $result['refunded_balance'],
+                    'Đã hoàn '.number_format($order->chargedAmount()).' VNĐ cho đơn nạp Carot #'.$order->id.'.');
+            }
+        }
+        return response()->json(['success' => true, 'replayed' => $result['replayed'],
+            'data' => (new CarotRechargeResource($order))->resolve()])->header('Cache-Control', 'no-store');
     }
 
     private function applyFilters($query, Request $request)

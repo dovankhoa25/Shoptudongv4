@@ -1,6 +1,7 @@
 // Admin/CarotRecharges/Index.tsx - Quản lý nạp Carot
 import React, { useMemo, useState } from 'react';
 import CarotPricingSettings, { CarotPricingData } from './CarotPricingSettings';
+import CarotResolutionModal, { CarotReconciliation, CarotResolutionAction } from './CarotResolutionModal';
 import { router, usePage } from "@inertiajs/react";
 import AdminLayout from "@/Layouts/AdminLayout";
 import { PageProps, PaginatedData } from "@/types";
@@ -8,11 +9,11 @@ import { formatCurrency, formatNumber } from "@/Utils/currencyHelper";
 import { Column, DataTable } from "@/Components/Table/DataTable";
 import {
     Coins, CheckCircle2, XCircle, Clock, Ban, User, Server,
-    Hash, Calendar, Eye, TrendingUp, Wallet, CalendarDays, CalendarRange
+    Hash, Calendar, Eye, TrendingUp, Wallet, CalendarDays, CalendarRange, RotateCcw
 } from 'lucide-react';
 import { useToast } from "@/Components/ToastProvider";
 import { useTableFilters } from "@/Hooks/useTableFilters";
-import { Card, Row, Col, Statistic, Badge, Modal, Table, Segmented } from 'antd';
+import { Alert, Button, Card, Row, Col, Statistic, Badge, Modal, Table, Segmented } from 'antd';
 
 // ===== Interfaces =====
 interface ICarotRechargeUser {
@@ -37,6 +38,7 @@ interface ICarotRecharge {
     status_label: string;
     message: string | null;
     api_response: any;
+    reconciliation?: CarotReconciliation;
     processed_at: string | null;
     created_at: string;
     updated_at: string;
@@ -128,6 +130,8 @@ export default function CarotRechargesPage() {
 
     const [selectedRecharge, setSelectedRecharge] = useState<ICarotRecharge | null>(null);
     const [showDetailModal, setShowDetailModal] = useState(false);
+    const [resolution, setResolution] = useState<{ order: ICarotRecharge; action: CarotResolutionAction } | null>(null);
+    const [refreshing, setRefreshing] = useState(false);
     const [statType, setStatType] = useState<'daily' | 'monthly' | 'yearly'>(statistics?.type || 'daily');
 
     // Laravel bọc resource collection không phân trang trong { data: [...] },
@@ -142,6 +146,24 @@ export default function CarotRechargesPage() {
     const handleView = (record: ICarotRecharge) => {
         setSelectedRecharge(record);
         setShowDetailModal(true);
+    };
+
+    const handleResolve = (record: ICarotRecharge, action: CarotResolutionAction) => {
+        if (refreshing || !canManagePricing || record.status !== 'pending' || !record.reconciliation?.can_resolve) return;
+        setShowDetailModal(false);
+        setSelectedRecharge(null);
+        setResolution({ order: record, action });
+    };
+
+    const refreshResolution = () => {
+        setResolution(null);
+        setRefreshing(true);
+        router.reload({ only: ['recharges', 'stats', 'statistics'], onFinish: () => setRefreshing(false) });
+    };
+
+    const handleResolved = () => {
+        toast.success(resolution?.action === 'refund' ? 'Đã hoàn đúng số tiền khách đã trả.' : 'Đã xác nhận đơn nạp thành công.');
+        refreshResolution();
     };
 
     const handleStatTypeChange = (value: string | number) => {
@@ -289,12 +311,13 @@ export default function CarotRechargesPage() {
                 { text: '🚫 Đã hủy', value: 'cancelled' }
             ],
             render: (value: string, record: ICarotRecharge) => {
+                const reconciling = value === 'pending' && record.reconciliation?.state === 'ambiguous';
                 const config = getStatusConfig(value);
                 const IconComponent = config.icon;
                 return (
                     <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${config.color}`}>
                         <IconComponent className="w-3 h-3" />
-                        {record.status_label || config.text}
+                        {reconciling ? 'Đang đối soát' : record.status_label || config.text}
                     </span>
                 );
             }
@@ -538,7 +561,7 @@ export default function CarotRechargesPage() {
             <DataTable<ICarotRecharge>
                 data={recharges.data}
                 columns={columns}
-                loading={loading}
+                loading={loading || refreshing}
                 searchValue={currentFilters.search || ''}
                 searchPreset="carotRecharges"
                 title="Quản lý nạp Carot"
@@ -566,6 +589,20 @@ export default function CarotRechargesPage() {
                         icon: Eye,
                         handler: handleView,
                         className: 'text-blue-600 hover:text-blue-800'
+                    },
+                    complete: {
+                        label: 'Xác nhận hoàn thành',
+                        icon: CheckCircle2,
+                        handler: record => handleResolve(record, 'complete'),
+                        condition: record => !refreshing && canManagePricing && record.status === 'pending' && record.reconciliation?.can_resolve === true,
+                        className: 'text-emerald-600 hover:text-emerald-700',
+                    },
+                    refund: {
+                        label: 'Hoàn tiền',
+                        icon: RotateCcw,
+                        handler: record => handleResolve(record, 'refund'),
+                        condition: record => !refreshing && canManagePricing && record.status === 'pending' && record.reconciliation?.can_resolve === true,
+                        className: 'text-rose-600 hover:text-rose-700',
                     }
                 }}
             />
@@ -583,6 +620,9 @@ export default function CarotRechargesPage() {
             >
                 {selectedRecharge && (
                     <div className="space-y-3">
+                        {selectedRecharge.status === 'pending' && selectedRecharge.reconciliation?.state === 'ambiguous' && <Alert type="warning" showIcon
+                            message="Lượt nạp đang đối soát"
+                            description={selectedRecharge.reconciliation.message || 'Chưa xác nhận được kết quả lần nạp trước.'} />}
                         <div className="grid grid-cols-2 gap-3 text-sm">
                             <div>
                                 <div className="text-slate-400 text-xs">Mã giao dịch</div>
@@ -626,6 +666,10 @@ export default function CarotRechargesPage() {
                                 <div className="text-sm bg-slate-50 border border-slate-200 rounded-lg p-3">{selectedRecharge.message}</div>
                             </div>
                         )}
+                        {canManagePricing && selectedRecharge.status === 'pending' && selectedRecharge.reconciliation?.can_resolve && <div className="flex flex-wrap gap-2 border-t border-slate-200 pt-3 dark:border-slate-700">
+                            <Button disabled={refreshing} type="primary" onClick={() => handleResolve(selectedRecharge, 'complete')}>Xác nhận hoàn thành</Button>
+                            <Button disabled={refreshing} danger onClick={() => handleResolve(selectedRecharge, 'refund')}>Hoàn tiền</Button>
+                        </div>}
                         {selectedRecharge.api_response && (
                             <div>
                                 <div className="text-slate-400 text-xs mb-1">Phản hồi API</div>
@@ -637,6 +681,9 @@ export default function CarotRechargesPage() {
                     </div>
                 )}
             </Modal>
+            {resolution && <CarotResolutionModal key={`${resolution.order.id}:${resolution.action}`}
+                order={resolution.order} action={resolution.action} onClose={() => setResolution(null)}
+                onResolved={handleResolved} onRefresh={refreshResolution} />}
         </>
     );
 }

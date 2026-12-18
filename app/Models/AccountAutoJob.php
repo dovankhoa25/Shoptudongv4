@@ -17,6 +17,6 @@ class AccountAutoJob extends Model implements HasMedia
     protected function casts(): array
     {
         return ['handover_login_password' => NroCredential::class, 'account_password' => NroCredential::class, 'future_chest' => 'boolean',
-            'lease_until' => 'datetime', 'manifest' => 'array', 'snapshot' => 'array'];
+            'expected_character_id' => 'integer', 'image_refresh_nick_id' => 'integer', 'lease_until' => 'datetime', 'manifest' => 'array', 'snapshot' => 'array'];
     }
 }
