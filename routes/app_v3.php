@@ -28,6 +28,7 @@ Route::middleware([TradingHmac::class, 'throttle:3000,1,trading-v3:'])->group(fu
     Route::prefix('carot/recharges')->group(function (): void {
         $controller=\App\Http\Controllers\Api\App\CarotRechargeController::class;
         Route::get('pending',[$controller,'pending']);
+        Route::post('success-batch',[$controller,'markSuccessBatch']);
         Route::get('{id}/attempt',[\App\Http\Controllers\AppAuto\VersionThree\CarotAttemptController::class,'show'])->whereNumber('id');
         Route::post('{id}/attempt',[\App\Http\Controllers\AppAuto\VersionThree\CarotAttemptController::class,'store'])->whereNumber('id');
         Route::post('{id}/success',[$controller,'markSuccess'])->whereNumber('id');

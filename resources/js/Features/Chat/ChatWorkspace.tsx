@@ -133,6 +133,16 @@ interface FailedChatSend {
     body: string;
     images: PendingChatImage[];
     isInternal: boolean;
+    signature: string;
+}
+
+interface ChatSendAttempt {
+    conversationId: number;
+    clientMessageId: string;
+}
+
+interface PendingChatSend extends ChatSendAttempt {
+    images: PendingChatImage[];
 }
 
 type ChatConversationListResponse = Omit<PaginatedChatConversations, 'meta'> & {
@@ -177,6 +187,8 @@ interface ChatTipCreateResponse {
 type RealtimeConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
 const CHAT_IMAGE_MAX_COUNT = 4;
+const CHAT_SEND_TIMEOUT_MS = 30_000;
+const CHAT_UPLOAD_TIMEOUT_MS = 120_000;
 const CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const CHAT_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MESSAGE_REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🎉'];
@@ -756,6 +768,13 @@ function isMessageMine(message: ChatMessage, currentUserId: number): boolean {
     return message.is_mine === true;
 }
 
+function confirmsSend(message: ChatMessage, attempt: ChatSendAttempt | null, currentUserId: number): boolean {
+    return attempt !== null && message.id > 0
+        && message.conversation_id === attempt.conversationId
+        && message.client_message_id === attempt.clientMessageId
+        && isMessageMine(message, currentUserId);
+}
+
 function applyMessageToConversation(
     conversation: ChatConversation,
     incoming: ChatMessage,
@@ -796,10 +815,13 @@ function mergeMessages(current: ChatMessage[], incoming: ChatMessage | ChatMessa
     for (const candidate of Array.isArray(incoming) ? incoming : [incoming]) {
         const matchingIndex = next.findIndex(message => (
             (candidate.id > 0 && message.id === candidate.id)
-            || (candidate.client_message_id && message.client_message_id === candidate.client_message_id)
+            || (candidate.client_message_id && message.client_message_id === candidate.client_message_id
+                && message.conversation_id === candidate.conversation_id
+                && message.sender?.id === candidate.sender?.id)
         ));
 
         if (matchingIndex >= 0) {
+            if (candidate.id < 0 && next[matchingIndex].id > 0) continue;
             const merged = { ...next[matchingIndex], ...candidate };
             if (candidate.id > 0 && candidate.delivery_state === undefined) {
                 delete merged.delivery_state;
@@ -1252,7 +1274,9 @@ export default function ChatWorkspace({
     const [internalNotesOpen, setInternalNotesOpen] = useState(false);
     const [internalNoteDraft, setInternalNoteDraft] = useState('');
     const [internalNoteError, setInternalNoteError] = useState<string | null>(null);
-    const [sendingInternalNote, setSendingInternalNote] = useState(false);
+    // The composer and the bubble must agree even when Echo beats the POST response.
+    const sending = useMemo(() => publicMessages.some(message => message.delivery_state === 'sending'), [publicMessages]);
+    const sendingInternalNote = useMemo(() => internalNotes.some(note => note.delivery_state === 'sending'), [internalNotes]);
     const [pinningNoteId, setPinningNoteId] = useState<number | null>(null);
     const [contexts, setContexts] = useState<ChatSubject[]>([]);
     const [agents, setAgents] = useState<ChatUser[]>([]);
@@ -1272,7 +1296,6 @@ export default function ChatWorkspace({
     const [loadingThread, setLoadingThread] = useState(false);
     const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
     const [hasMoreMessages, setHasMoreMessages] = useState(false);
-    const [sending, setSending] = useState(false);
     const [actionLoading, setActionLoading] = useState(false);
     const [subjectDetailLoading, setSubjectDetailLoading] = useState(false);
     const [relatedOrderDetail, setRelatedOrderDetail] = useState<RelatedOrderDetail | null>(null);
@@ -1303,7 +1326,8 @@ export default function ChatWorkspace({
     const preservingHistoryScrollRef = useRef(false);
     const messageNearBottomRef = useRef(true);
     const previousLastMessageKeyRef = useRef<string | null>(null);
-    const pendingSendRef = useRef<{ signature: string; clientMessageId: string } | null>(null);
+    const pendingSendRef = useRef<PendingChatSend | null>(null);
+    const pendingNoteRef = useRef<ChatSendAttempt | null>(null);
     const failedSendsRef = useRef<Map<string, FailedChatSend>>(new Map());
     const localImageUrlsRef = useRef<Set<string>>(new Set());
     const openRequestRef = useRef(0);
@@ -1336,7 +1360,6 @@ export default function ChatWorkspace({
     const recoveryCheckpointsRef = useRef<Map<number, number>>(new Map());
     const optimisticMessageIdRef = useRef(-1);
     const seenRealtimeMessageIdsRef = useRef<Set<number>>(new Set());
-    const deliveredClientMessageIdsRef = useRef<Set<string>>(new Set());
     const latestKnownMessageIdsRef = useRef<Map<number, number>>(new Map());
     const reactionRequestsRef = useRef<Set<string>>(new Set());
     const attachmentRefreshAtRef = useRef<Map<string, number>>(new Map());
@@ -1472,6 +1495,25 @@ export default function ChatWorkspace({
         conversationsRef.current = conversations;
     }, [conversations]);
 
+    const finishSend = useCallback((attempt: PendingChatSend) => {
+        if (pendingSendRef.current !== attempt) return;
+        pendingSendRef.current = null;
+        failedSendsRef.current.delete(attempt.clientMessageId);
+        for (const image of attempt.images) {
+            if (localImageUrlsRef.current.delete(image.previewUrl)) URL.revokeObjectURL(image.previewUrl);
+        }
+    }, []);
+
+    // A persisted message can arrive via Echo, a reconnect delta, or a fresh thread snapshot.
+    const confirmPendingSend = useCallback((message: ChatMessage) => {
+        if (message.is_internal) {
+            if (confirmsSend(message, pendingNoteRef.current, currentUserId)) pendingNoteRef.current = null;
+            return;
+        }
+        const pending = pendingSendRef.current;
+        if (pending && confirmsSend(message, pending, currentUserId)) finishSend(pending);
+    }, [currentUserId, finishSend]);
+
     useEffect(() => {
         messagesRef.current = messages;
     }, [messages]);
@@ -1510,6 +1552,8 @@ export default function ChatWorkspace({
         if (realtimeRefreshTimerRef.current !== null) window.clearTimeout(realtimeRefreshTimerRef.current);
         localImageUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
         localImageUrlsRef.current.clear();
+        pendingSendRef.current = null;
+        pendingNoteRef.current = null;
         failedSendsRef.current.clear();
         attachmentRefreshAtRef.current.clear();
     }, []);
@@ -1558,7 +1602,7 @@ export default function ChatWorkspace({
         setInternalNotesOpen(false);
         setInternalNoteDraft('');
         setInternalNoteError(null);
-        setSendingInternalNote(false);
+        pendingNoteRef.current = null;
         setPinningNoteId(null);
         setDraft('');
         setPendingImages([]);
@@ -1916,6 +1960,8 @@ export default function ChatWorkspace({
 
             // Keep local optimistic messages, but let the fresh server snapshot
             // replace persisted fields such as expiring signed attachment URLs.
+            response.data.messages.forEach(confirmPendingSend);
+            response.data.internal_notes?.forEach(confirmPendingSend);
             const normalizedMessages = mergeMessages(
                 messagesRef.current.filter(message => message.conversation_id === conversationId),
                 response.data.messages,
@@ -1944,8 +1990,9 @@ export default function ChatWorkspace({
             setHasMoreMessages(response.data.has_more);
             const normalizedInternalNotes = mode === 'agent'
                 ? mergeMessages(
-                    response.data.internal_notes ?? [],
-                    response.data.data.pinned_note ? [response.data.data.pinned_note] : [],
+                    internalNotesRef.current.filter(note => note.id < 0 && note.conversation_id === conversationId),
+                    [...(response.data.internal_notes ?? []),
+                        ...(response.data.data.pinned_note ? [response.data.data.pinned_note] : [])],
                 )
                 : [];
             internalNotesRef.current = normalizedInternalNotes;
@@ -1976,7 +2023,7 @@ export default function ChatWorkspace({
         } finally {
             if (requestId === openRequestRef.current) setLoadingThread(false);
         }
-    }, [baseUrl, commitSelected, mergeConversationSnapshot, mode, scheduleMarkRead]);
+    }, [baseUrl, commitSelected, confirmPendingSend, mergeConversationSnapshot, mode, scheduleMarkRead]);
 
     const refreshExpiredAttachment = useCallback((attachment: ChatAttachment) => {
         const conversationId = selectedIdRef.current;
@@ -2182,6 +2229,7 @@ export default function ChatWorkspace({
             });
             if (selectedIdRef.current !== conversationId) return;
 
+            response.data.data.forEach(confirmPendingSend);
             const pending = internalNotesRef.current.filter(note => note.id < 0);
             const pinnedNote = selectedRef.current?.id === conversationId
                 ? selectedRef.current.pinned_note
@@ -2201,7 +2249,7 @@ export default function ChatWorkspace({
         } catch {
             // Realtime reconnect will retry on the next focus/subscription event.
         }
-    }, [baseUrl, commitSelected, loadingThread, mode]);
+    }, [baseUrl, commitSelected, confirmPendingSend, loadingThread, mode]);
 
     useEffect(() => {
         if (mode !== 'customer') return;
@@ -2258,15 +2306,6 @@ export default function ChatWorkspace({
                     if (typeof oldestConversationId === 'number') {
                         realtimeConversationOverlaysRef.current.delete(oldestConversationId);
                     }
-                }
-            }
-        }
-        if (incoming.id > 0 && incoming.client_message_id) {
-            deliveredClientMessageIdsRef.current.add(incoming.client_message_id);
-            if (deliveredClientMessageIdsRef.current.size > 2000) {
-                const oldestClientMessageId = deliveredClientMessageIdsRef.current.values().next().value;
-                if (typeof oldestClientMessageId === 'string') {
-                    deliveredClientMessageIdsRef.current.delete(oldestClientMessageId);
                 }
             }
         }
@@ -2434,6 +2473,7 @@ export default function ChatWorkspace({
 
                 const recovered = response.data.data;
                 if (recovered.length > 0) {
+                    recovered.forEach(confirmPendingSend);
                     const batchLastMessage = recovered.reduce<ChatMessage | null>((latest, message) => (
                         message.id > 0 && (!latest || message.id > latest.id) ? message : latest
                     ), null);
@@ -2482,7 +2522,7 @@ export default function ChatWorkspace({
                 recoveryAbortRef.current = null;
             }
         }
-    }, [baseUrl, loadingThread, scheduleMarkRead, updateConversationFromMessage]);
+    }, [baseUrl, confirmPendingSend, loadingThread, scheduleMarkRead, updateConversationFromMessage]);
 
     useEffect(() => {
         if (loadingThread || !recoveryPendingRef.current) return;
@@ -2555,6 +2595,9 @@ export default function ChatWorkspace({
 
     const handleRealtimeMessage = useCallback((event: ChatMessageEvent) => {
         const incoming = event.message;
+        confirmPendingSend(incoming);
+        // When HTTP wins the race, its later echo must not roll back the next outgoing preview.
+        if (incoming.id > 0 && seenRealtimeMessageIdsRef.current.has(incoming.id) && isMessageMine(incoming, currentUserId)) return;
         updateConversationFromMessage(incoming, event.conversation);
         if (selectedIdRef.current === incoming.conversation_id) {
             if (incoming.is_internal) {
@@ -2589,7 +2632,7 @@ export default function ChatWorkspace({
             });
             if (!isMessageMine(incoming, currentUserId)) scheduleMarkRead(incoming.conversation_id, incoming.id);
         }
-    }, [commitSelected, currentUserId, scheduleMarkRead, updateConversationFromMessage]);
+    }, [commitSelected, confirmPendingSend, currentUserId, scheduleMarkRead, updateConversationFromMessage]);
 
     const handleRealtimeRead = useCallback((event: ChatReadEvent) => {
         if (event.reader.id === currentUserId) {
@@ -2641,7 +2684,7 @@ export default function ChatWorkspace({
         if (event.conversation_id !== selectedIdRef.current || event.reader.kind !== 'agent') return;
         setMessages(previous => {
             const next = previous.map(message => {
-                if (message.id > event.last_read_message_id) return message;
+                if (message.id <= 0 || message.id > event.last_read_message_id) return message;
                 const reader: ChatSeenBy = { ...event.reader, read_at: event.read_at };
                 const seenBy = message.seen_by.some(item => item.id === reader.id)
                     ? message.seen_by.map(item => item.id === reader.id ? reader : item)
@@ -2817,19 +2860,17 @@ export default function ChatWorkspace({
         event?.preventDefault();
         const body = (retryPayload?.body ?? draft).trim();
         const images = retryPayload?.images ?? pendingImages;
-        if (!selected || (!body && images.length === 0) || sending) return;
+        if (!selected || !selected.permissions.reply || selected.status === 'closed'
+            || (!body && images.length === 0) || sending || pendingSendRef.current) return;
         const conversationId = selected.id;
         const isInternal = retryPayload?.isInternal ?? false;
         const conversationBeforeSend = conversationsRef.current.find(item => item.id === conversationId);
-        setSending(true);
         setError(null);
         const imageSignature = images.map(image => `${image.file.name}:${image.file.size}:${image.file.lastModified}`).join('|');
         const signature = `${conversationId}:${isInternal ? 'internal' : 'public'}:${body}:${imageSignature}`;
-        const pendingSend = retryPayload
-            ? { signature, clientMessageId: retryPayload.clientMessageId }
-            : pendingSendRef.current?.signature === signature
-                ? pendingSendRef.current
-                : { signature, clientMessageId: crypto.randomUUID() };
+        const retryId = retryPayload?.clientMessageId
+            ?? [...failedSendsRef.current].find(([, failed]) => failed.signature === signature)?.[0];
+        const pendingSend = { conversationId, clientMessageId: retryId ?? crypto.randomUUID(), images };
         pendingSendRef.current = pendingSend;
         const optimisticMessage: ChatMessage = {
             id: optimisticMessageIdRef.current--,
@@ -2885,8 +2926,9 @@ export default function ChatWorkspace({
                 `${baseUrl}/conversations/${conversationId}/messages`,
                 formData,
                 {
-                    onUploadProgress: progressEvent => {
-                        if (images.length === 0 || !progressEvent.total || selectedIdRef.current !== conversationId) return;
+                    timeout: images.length > 0 ? CHAT_UPLOAD_TIMEOUT_MS : CHAT_SEND_TIMEOUT_MS,
+                    onUploadProgress: images.length === 0 ? undefined : progressEvent => {
+                        if (!progressEvent.total || pendingSendRef.current !== pendingSend || selectedIdRef.current !== conversationId) return;
                         const deliveryProgress = Math.min(99, Math.round((progressEvent.loaded / progressEvent.total) * 100));
                         setMessages(previous => {
                             const next = previous.map(message => message.client_message_id === pendingSend.clientMessageId
@@ -2898,6 +2940,8 @@ export default function ChatWorkspace({
                     },
                 },
             );
+            // An earlier POST must never replace a newer message, read receipt or draft.
+            if (pendingSendRef.current !== pendingSend || selectedIdRef.current !== conversationId) return;
             const sent = {
                 ...response.data.data,
                 attachments: messageAttachments(response.data.data),
@@ -2937,28 +2981,16 @@ export default function ChatWorkspace({
             if (responseConversation && selectedIdRef.current === conversationId) {
                 commitSelected(mergeConversationSnapshot(conversationId, responseConversation, [sent]));
             }
-            images.forEach(image => {
-                URL.revokeObjectURL(image.previewUrl);
-                localImageUrlsRef.current.delete(image.previewUrl);
-            });
-            failedSendsRef.current.delete(pendingSend.clientMessageId);
-            pendingSendRef.current = null;
+            finishSend(pendingSend);
         } catch (requestError) {
-            const deliveredMessage = deliveredClientMessageIdsRef.current.has(pendingSend.clientMessageId)
-                || messagesRef.current.some(message => (
-                message.id > 0 && message.client_message_id === pendingSend.clientMessageId
-            ));
-            if (deliveredMessage) {
-                images.forEach(image => {
-                    URL.revokeObjectURL(image.previewUrl);
-                    localImageUrlsRef.current.delete(image.previewUrl);
-                });
-                failedSendsRef.current.delete(pendingSend.clientMessageId);
-                pendingSendRef.current = null;
+            if (pendingSendRef.current !== pendingSend || selectedIdRef.current !== conversationId) return;
+            if (messagesRef.current.some(message => confirmsSend(message, pendingSend, currentUserId))) {
+                finishSend(pendingSend);
                 return;
             }
+            pendingSendRef.current = null;
             const failedMessage: ChatMessage = { ...optimisticMessage, delivery_state: 'failed', delivery_progress: undefined };
-            failedSendsRef.current.set(pendingSend.clientMessageId, { body, images, isInternal });
+            failedSendsRef.current.set(pendingSend.clientMessageId, { body, images, isInternal, signature });
             if (selectedIdRef.current === conversationId) {
                 setMessages(previous => {
                     const next = previous.map(message => (
@@ -3010,8 +3042,6 @@ export default function ChatWorkspace({
                     : current);
             }
             setError(errorMessage(requestError));
-        } finally {
-            setSending(false);
         }
     };
 
@@ -3024,7 +3054,7 @@ export default function ChatWorkspace({
             || !canWriteInternalNote
             || conversation.status === 'closed'
             || !body
-            || sendingInternalNote) return;
+            || sendingInternalNote || pendingNoteRef.current) return;
 
         const conversationId = conversation.id;
         const clientMessageId = crypto.randomUUID();
@@ -3050,7 +3080,8 @@ export default function ChatWorkspace({
             delivery_state: 'sending',
         };
 
-        setSendingInternalNote(true);
+        const pendingNote = { conversationId, clientMessageId };
+        pendingNoteRef.current = pendingNote;
         setInternalNoteError(null);
         setInternalNoteDraft('');
         setInternalNotes(previous => {
@@ -3067,14 +3098,13 @@ export default function ChatWorkspace({
                 body,
                 client_message_id: clientMessageId,
                 is_internal: true,
-            });
+            }, { timeout: CHAT_SEND_TIMEOUT_MS });
+            if (pendingNoteRef.current !== pendingNote || selectedIdRef.current !== conversationId) return;
             const sent = {
                 ...response.data.data,
                 attachments: messageAttachments(response.data.data),
                 reactions: messageReactions(response.data.data),
             };
-            if (selectedIdRef.current !== conversationId) return;
-
             setInternalNotes(previous => {
                 const next = mergeMessages(previous, sent);
                 internalNotesRef.current = next;
@@ -3084,8 +3114,8 @@ export default function ChatWorkspace({
                 commitSelected(mergeConversationSnapshot(conversationId, response.data.conversation, [sent]));
             }
         } catch (requestError) {
-            const delivered = deliveredClientMessageIdsRef.current.has(clientMessageId)
-                || internalNotesRef.current.some(note => note.id > 0 && note.client_message_id === clientMessageId);
+            if (pendingNoteRef.current !== pendingNote) return;
+            const delivered = internalNotesRef.current.some(note => confirmsSend(note, pendingNote, currentUserId));
             if (!delivered && selectedIdRef.current === conversationId) {
                 setInternalNotes(previous => {
                     const next = previous.filter(note => note.client_message_id !== clientMessageId);
@@ -3096,7 +3126,7 @@ export default function ChatWorkspace({
                 setInternalNoteError(errorMessage(requestError));
             }
         } finally {
-            if (selectedIdRef.current === conversationId) setSendingInternalNote(false);
+            if (pendingNoteRef.current === pendingNote) pendingNoteRef.current = null;
         }
     };
 

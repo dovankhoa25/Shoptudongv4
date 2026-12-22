@@ -6,14 +6,19 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\App\UpdateCarotRechargeRequest;
 use App\Http\Resources\Api\AppCarotRechargeResource as CarotRechargeResource;
 use App\Models\CarotRecharge;
-
-
 use App\Services\CarotManualResolution;
 use App\Services\CarotSettlement;
 use App\Services\UserRealtimeNotifier;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Throwable;
 
 class CarotRechargeController extends Controller
 {
@@ -51,8 +56,10 @@ class CarotRechargeController extends Controller
                 })->orderBy('id')->get(['id', 'status', 'message', 'transaction_code', 'provider_topup_id', 'provider_balance_after'])
                 ->map(fn (CarotRecharge $order) => CarotManualResolution::resolvedData($order))->all();
         }
+
         return response()->json([
             'success' => true,
+            ...($request->attributes->get('unified_hmac_verified') === true ? ['supports_success_batch' => true] : []),
             'data' => CarotRechargeResource::collection($recharges)->resolve(),
             'pricing' => app(\App\Services\CarotPricing::class)->data()['prices'],
             'admin_resolutions' => $adminResolutions,
@@ -65,41 +72,76 @@ class CarotRechargeController extends Controller
             return $this->unauthorizedResponse();
         }
 
+        return $this->applySuccess($id, $request->validated());
+    }
+
+    public function markSuccessBatch(Request $request): JsonResponse
+    {
+        if ($request->attributes->get('unified_hmac_verified') !== true) {
+            return $this->unauthorizedResponse();
+        }
+
+        // An invalid or duplicate ID cannot be acknowledged unambiguously.
+        // Validate all identifiers before the first write, then commit each order independently.
+        $request->validate([
+            'items' => ['required', 'array', 'list', 'min:1', 'max:20'],
+            'items.*.id' => ['required', 'integer:strict', 'min:1', 'distinct'],
+        ]);
+        $results = [];
+        foreach ($request->input('items') as $item) {
+            $id = (int) $item['id'];
+            try {
+                $response = $this->applySuccess($id, $item, validateItem: true);
+                $result = ['http_status' => $response->getStatusCode(), ...$response->getData(true)];
+            } catch (ValidationException $error) {
+                $result = ['http_status' => 422, 'success' => false, 'message' => $error->getMessage(), 'errors' => $error->errors()];
+            } catch (ModelNotFoundException) {
+                $result = ['http_status' => 404, 'success' => false, 'message' => 'Không tìm thấy đơn nạp Carot.'];
+            } catch (HttpExceptionInterface $error) {
+                $result = ['http_status' => $error->getStatusCode(), 'success' => false, 'message' => $error->getMessage()];
+            } catch (Throwable $error) {
+                report($error);
+                $result = ['http_status' => 500, 'success' => false, 'message' => 'Chưa lưu được biên nhận. Vui lòng gửi lại kết quả đơn này.'];
+            }
+            $results[] = ['id' => $id, ...$result];
+        }
+
+        return response()->json(['success' => true, 'results' => $results]);
+    }
+
+    private function applySuccess(int $id, array $fields, bool $validateItem = false): JsonResponse
+    {
         try {
-        $result = DB::transaction(function () use ($request, $id) {
-            $recharge = CarotRecharge::where('id', $id)
-                ->lockForUpdate()
-                ->firstOrFail();
+            $result = DB::transaction(function () use ($fields, $id, $validateItem) {
+                $recharge = CarotRecharge::whereKey($id)->lockForUpdate()->firstOrFail();
 
-            if (CarotManualResolution::wasResolved($recharge)) {
-                throw new \Illuminate\Http\Exceptions\HttpResponseException(CarotManualResolution::resolvedResponse($recharge));
-            }
+                if (CarotManualResolution::wasResolved($recharge)) {
+                    return CarotManualResolution::resolvedResponse($recharge);
+                }
+                if (! $this->canUpdateToStatus($recharge, CarotRecharge::STATUS_SUCCESS)) {
+                    return $this->invalidStatusResponse($recharge);
+                }
+                if ($validateItem) {
+                    $fields = Validator::make($fields, UpdateCarotRechargeRequest::rulesFor($id))->validate();
+                }
+                $oldStatus = $recharge->status;
+                $this->updateStatus($recharge, CarotRecharge::STATUS_SUCCESS, $fields);
 
-            if (! $this->canUpdateToStatus($recharge, CarotRecharge::STATUS_SUCCESS)) {
                 return [
-                    'success' => false,
-                    'recharge' => $recharge,
+                    'recharge' => $recharge->fresh(),
+                    'status_changed' => $oldStatus !== CarotRecharge::STATUS_SUCCESS,
                 ];
-            }
-
-            $oldStatus = $recharge->status;
-            $this->updateStatus($recharge, CarotRecharge::STATUS_SUCCESS, $request);
-
-            return [
-                'success' => true,
-                'recharge' => $recharge->fresh(),
-                'status_changed' => $oldStatus !== CarotRecharge::STATUS_SUCCESS,
-            ];
-        });
-        } catch (\Illuminate\Database\UniqueConstraintViolationException $error) {
-            $providerId = $request->input('provider_topup_id') ?: $request->input('transaction_code');
-            if ($providerId && CarotRecharge::where('provider_topup_id', $providerId)->whereKeyNot($id)->exists())
+            });
+        } catch (UniqueConstraintViolationException $error) {
+            $providerId = $fields['provider_topup_id'] ?? $fields['transaction_code'] ?? null;
+            if ($providerId && CarotRecharge::where('provider_topup_id', $providerId)->whereKeyNot($id)->exists()) {
                 return response()->json(['success' => false, 'message' => 'ID TOPUP đã gắn với đơn khác. Cần đối chiếu trước khi cập nhật.'], 409);
+            }
             throw $error;
         }
 
-        if (! $result['success']) {
-            return $this->invalidStatusResponse($result['recharge']);
+        if ($result instanceof JsonResponse) {
+            return $result;
         }
 
         if ($result['status_changed']) {
@@ -130,7 +172,7 @@ class CarotRechargeController extends Controller
                 ->firstOrFail();
 
             if (CarotManualResolution::wasResolved($recharge)) {
-                throw new \Illuminate\Http\Exceptions\HttpResponseException(CarotManualResolution::resolvedResponse($recharge));
+                throw new HttpResponseException(CarotManualResolution::resolvedResponse($recharge));
             }
 
             if (! $this->canUpdateToStatus($recharge, CarotRecharge::STATUS_FAILED)) {
@@ -141,7 +183,7 @@ class CarotRechargeController extends Controller
             }
 
             $oldStatus = $recharge->status;
-            $this->updateStatus($recharge, CarotRecharge::STATUS_FAILED, $request);
+            $this->updateStatus($recharge, CarotRecharge::STATUS_FAILED, $request->validated());
 
             $refundedBalance = null;
             if ($oldStatus === CarotRecharge::STATUS_PENDING) {
@@ -193,33 +235,35 @@ class CarotRechargeController extends Controller
     private function updateStatus(
         CarotRecharge $recharge,
         string $newStatus,
-        UpdateCarotRechargeRequest $request
+        array $fields
     ): void {
         $oldStatus = $recharge->status;
 
         if ($oldStatus === $newStatus) {
-            $recharge->update($this->statusPayload($newStatus, $request, false, $recharge));
+            $recharge->update($this->statusPayload($newStatus, $fields, false, $recharge));
 
             return;
         }
 
-        $recharge->update($this->statusPayload($newStatus, $request, true, $recharge));
+        $recharge->update($this->statusPayload($newStatus, $fields, true, $recharge));
 
         $this->adjustStatistics($recharge, $oldStatus, $newStatus);
     }
 
     private function statusPayload(
         string $status,
-        UpdateCarotRechargeRequest $request,
+        array $fields,
         bool $includeStatus = true,
         ?CarotRecharge $recharge = null
     ): array {
         $payload = [
-            'message' => $request->message ?? $this->defaultMessage($status),
+            'message' => $fields['message'] ?? $this->defaultMessage($status),
             'processed_at' => $recharge?->processed_at ?? now(),
         ];
 
-        if ($request->exists('api_response')) $payload['api_response'] = $request->api_response;
+        if (array_key_exists('api_response', $fields)) {
+            $payload['api_response'] = $fields['api_response'];
+        }
 
         if ($includeStatus) {
             $payload['status'] = $status;
@@ -227,14 +271,14 @@ class CarotRechargeController extends Controller
 
         if ($status === CarotRecharge::STATUS_SUCCESS) {
             // transaction_code is accepted only as an old-tool alias; shop order codes remain stable.
-            $id = $request->input('provider_topup_id') ?: $request->input('transaction_code');
+            $id = $fields['provider_topup_id'] ?? $fields['transaction_code'] ?? null;
             if ($id !== null && $id !== '') {
                 $id = (string) $id;
                 abort_if($recharge?->provider_topup_id !== null && $recharge->provider_topup_id !== $id, 409, 'ID TOPUP đã xác nhận không được thay đổi.');
                 $payload['provider_topup_id'] = $id;
             }
-            if ($request->input('provider_balance_after') !== null) {
-                $balance = number_format((float) $request->input('provider_balance_after'), 2, '.', '');
+            if (isset($fields['provider_balance_after'])) {
+                $balance = number_format((float) $fields['provider_balance_after'], 2, '.', '');
                 abort_if($recharge?->provider_balance_after !== null && $recharge->provider_balance_after !== $balance,
                     409, 'Số dư sau nạp đã xác nhận không được thay đổi.');
                 $payload['provider_balance_after'] = $balance;
@@ -253,9 +297,12 @@ class CarotRechargeController extends Controller
     {
         app(CarotSettlement::class)->adjustStatistics($recharge, $oldStatus, $newStatus);
     }
+
     private function isAuthorizedApp(Request $request): bool
     {
-        if ($request->attributes->get('unified_hmac_verified') === true) return true;
+        if ($request->attributes->get('unified_hmac_verified') === true) {
+            return true;
+        }
         $appKey = config('services.carot_app_key');
 
         return $appKey && hash_equals($appKey, (string) $request->header('X-App-Key'));

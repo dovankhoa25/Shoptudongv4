@@ -86,7 +86,8 @@ class ChatAbuseProtectionTest extends TestCase
 
         $url = '/api/chat/conversations/'.$conversation->id.'/messages';
         $this->postJson($url, ['body' => 'Một'])->assertCreated();
-        for ($i = 0; $i < 99; $i++) {
+        // The shared 20-request budget already includes the POST above.
+        for ($i = 1; $i < 20; $i++) {
             $this->getJson('/api/chat/unread-summary')->assertOk();
         }
         $this->postJson($url, ['body' => 'Vượt tổng hạn mức'])->assertStatus(429)->assertHeader('Retry-After');

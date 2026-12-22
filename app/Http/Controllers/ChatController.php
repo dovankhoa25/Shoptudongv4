@@ -32,6 +32,8 @@ use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Throwable;
 
+use function Illuminate\Support\defer;
+
 class ChatController extends Controller
 {
     public function __construct(
@@ -529,7 +531,6 @@ class ChatController extends Controller
                 'max:'.max(1, (int) config('chat.attachments.max_kilobytes', 5120)),
                 'dimensions:max_width=8000,max_height=8000',
                 new \App\Rules\DecodableImage,
-                new \App\Rules\DecodableImage,
             ],
         ]);
 
@@ -589,7 +590,12 @@ class ChatController extends Controller
         }
 
         $this->prepareConversation($conversation, $request->user());
-        $message->loadMissing(['sender:id,username,chat_display_name,avatar', 'media', 'reactions', 'tip.payer', 'tip.recipient']);
+        // A note or an idempotent retry may refer to a different message.
+        if ($conversation->lastMessage?->is($message)) {
+            $message = $conversation->lastMessage;
+        } else {
+            $message->loadMissing(['sender:id,username,chat_display_name,avatar', 'media', 'reactions', 'tip.payer', 'tip.recipient']);
+        }
         $message->setRelation('conversation', $conversation);
         $messagePayload = (new ChatMessageResource($message))->resolve($request);
 
@@ -607,20 +613,22 @@ class ChatController extends Controller
             $senderParticipant = $conversation->participants
                 ->firstWhere('user_id', $request->user()->getKey());
             if ($senderParticipant?->last_read_message_id) {
-                $this->realtime->read(
+                // The read cursor is committed. Don't hold the send response for a second broadcast.
+                $reader = [
+                    'id' => (int) $request->user()->id,
+                    'username' => $request->user()->username,
+                    'display_name' => $senderParticipant->role === 'agent'
+                        ? $request->user()->chatDisplayName()
+                        : $request->user()->username,
+                    'avatar' => $request->user()->chat_avatar_url,
+                    'kind' => $senderParticipant->role,
+                ];
+                defer(fn () => $this->realtime->read(
                     $conversation,
-                    [
-                        'id' => (int) $request->user()->id,
-                        'username' => $request->user()->username,
-                        'display_name' => $senderParticipant->role === 'agent'
-                            ? $request->user()->chatDisplayName()
-                            : $request->user()->username,
-                        'avatar' => $request->user()->chat_avatar_url,
-                        'kind' => $senderParticipant->role,
-                    ],
+                    $reader,
                     (int) $senderParticipant->last_read_message_id,
                     $senderParticipant->last_read_at->toIso8601String(),
-                );
+                ));
             }
         }
 

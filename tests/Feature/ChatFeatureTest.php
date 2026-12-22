@@ -21,6 +21,7 @@ use App\Services\Chat\ChatManager;
 use App\Services\Chat\ChatRealtimeNotifier;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -533,6 +534,32 @@ class ChatFeatureTest extends TestCase
 
         $this->assertSame($firstId, $secondId);
         $this->assertDatabaseCount('chat_messages', 1);
+    }
+
+    public function test_sending_defers_only_the_read_receipt_and_retry_returns_the_original_message(): void
+    {
+        $customer = User::factory()->create();
+        $conversation = $this->conversationFor($customer);
+        $url = "/chat/conversations/{$conversation->id}/messages";
+        $payload = ['body' => 'Tin đầu', 'client_message_id' => (string) Str::uuid()];
+        $events = [];
+        foreach ([ChatMessageSent::class, RequestHandled::class, ChatReadUpdated::class] as $event) {
+            Event::listen($event, function (object $event) use (&$events): void {
+                $events[] = $event::class;
+            });
+        }
+
+        $first = $this->actingAs($customer)->postJson($url, $payload)->assertCreated()->json('data.id');
+        $this->assertSame([ChatMessageSent::class, RequestHandled::class, ChatReadUpdated::class], $events);
+        $second = $this->postJson($url, ['body' => 'Tin sau', 'client_message_id' => (string) Str::uuid()])
+            ->assertCreated()->json('data.id');
+
+        $events = [];
+        $this->postJson($url, $payload)->assertOk()
+            ->assertJsonPath('data.id', $first)
+            ->assertJsonPath('data.body', 'Tin đầu')
+            ->assertJsonPath('conversation.last_message.id', $second);
+        $this->assertSame([RequestHandled::class], $events);
     }
 
     public function test_older_messages_can_be_loaded_without_truncating_chat_history(): void
