@@ -9,7 +9,7 @@ use Illuminate\Validation\Rule;
 
 final class CarotPricing
 {
-    public const AMOUNTS = [10000, 20000, 30000, 50000, 100000, 200000, 300000, 500000, 1000000];
+    public const AMOUNTS = [10000, 20000, 50000, 100000, 200000, 500000, 1000000];
     private const KEY = 'carot.prices.v1';
 
     public function data(): array
