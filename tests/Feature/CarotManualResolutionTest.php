@@ -3,9 +3,11 @@
 namespace Tests\Feature;
 
 use App\Events\UserEvent;
+use App\Http\Middleware\HandleInertiaRequests;
 use App\Models\{CarotRecharge, CarotToolAttempt, User};
 use App\Services\{CarotManualResolution, TransactionService};
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB, Event};
 use Illuminate\Support\Str;
 use Spatie\Permission\Models\{Permission, Role};
@@ -137,7 +139,89 @@ class CarotManualResolutionTest extends TestCase
         $this->assertDatabaseCount('audit_logs', 0);
     }
 
-    public function test_only_bound_ambiguous_journal_allows_resolution(): void
+    private function confirmed(string $receipt, string $field = 'ProviderTopupId'): CarotRecharge
+    {
+        $order = $this->order(2);
+        $attempt = $order->toolAttempt;
+        $attempt->update(['journal' => [...$attempt->journal, $field => $receipt]]);
+        return $order;
+    }
+
+    public function test_duplicate_receipts_on_the_admin_page_are_checked_together_and_rechecked_before_settlement(): void
+    {
+        $this->manager()->givePermissionTo('carot-recharges.view');
+        $owner = $this->order(null);
+        $owner->update(['status' => 'success', 'provider_topup_id' => '1619667']);
+        $first = $this->confirmed('1619667');
+        $second = $this->confirmed('1619667', 'TransactionCode');
+        $unbound = $this->confirmed('1619668');
+        $invalid = $this->confirmed('1619667');
+        $invalid->toolAttempt->update(['attempt_key' => (string) Str::uuid()]);
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        try {
+            $response = $this->get('/admin/carot-recharges?status=pending', [
+                'X-Inertia' => 'true',
+                'X-Inertia-Version' => app(HandleInertiaRequests::class)->version(Request::create('/login')) ?? '',
+            ])->assertOk();
+            $queries = DB::getQueryLog();
+        } finally {
+            DB::disableQueryLog();
+        }
+        $this->assertCount(1, array_filter($queries, fn ($row) => str_contains($row['query'], 'provider_topup_id" in')));
+        $rows = collect($response->json('props.recharges.data'))->keyBy('id');
+        foreach ([$first, $second] as $order) {
+            $row = $rows[$order->id];
+            $this->assertTrue($row['reconciliation']['can_resolve']);
+            $this->assertSame('confirmed', $row['reconciliation']['state']);
+            $this->assertSame($owner->id, $row['reconciliation']['conflicting_order_id']);
+            $this->assertStringContainsString("1619667 đã gắn với đơn #{$owner->id}", $row['message']);
+            $this->assertNull($row['provider_topup_id']);
+        }
+        $this->assertFalse($rows[$unbound->id]['reconciliation']['can_resolve']);
+        $this->assertFalse($rows[$invalid->id]['reconciliation']['can_resolve']);
+        $this->resolve($invalid, $this->payload())->assertConflict();
+        $this->resolve($unbound, $this->payload())->assertConflict();
+        $owner->update(['provider_topup_id' => '1619669']);
+        $this->resolve($first, $this->payload())->assertConflict();
+        $this->assertSame('pending', $first->fresh()->status);
+        $this->assertDatabaseCount('transactions', 0);
+        $this->assertDatabaseCount('audit_logs', 0);
+    }
+
+    public function test_confirmed_duplicate_is_resolved_manually_without_moving_the_original_receipt_or_refunding_twice(): void
+    {
+        $this->manager();
+        $owner = $this->order(null);
+        $owner->update(['status' => 'success', 'provider_topup_id' => '1619667']);
+        $order = $this->confirmed('1619667');
+        $original = $order->toolAttempt->journal;
+        $this->resolve($order, $this->payload(extra: ['provider_checked' => false]))->assertUnprocessable();
+        $this->resolve($order, $this->payload('complete', ['provider_topup_id' => '1619667']))->assertConflict();
+        $this->assertSame('pending', $order->fresh()->status);
+        $this->assertDatabaseCount('transactions', 0);
+        $this->resolve($order, $this->payload())->assertOk()->assertJsonPath('data.status', 'failed');
+        $this->resolve($order, $this->payload())->assertOk()->assertJsonPath('replayed', true);
+        $this->assertSame(100000, (int) $order->user->fresh()->balance);
+        $this->assertDatabaseCount('transactions', 1);
+        $this->assertSame($original, $order->fresh()->toolAttempt->journal);
+        $this->assertNull($order->fresh()->provider_topup_id);
+        $meta = json_decode(CarotManualResolution::audits($order)->value('meta'), true);
+        $this->assertSame(2, $meta['tool_state']);
+        $this->assertSame($owner->id, $meta['conflicting_order_id']);
+        $this->assertSame('1619667', $meta['conflicting_provider_topup_id']);
+        $this->provider($order, 'success')->assertConflict()->assertJsonPath('code', 'order_resolved');
+        $complete = $this->confirmed('1619667');
+        $this->resolve($complete, $this->payload('complete', ['provider_topup_id' => '1619668']))
+            ->assertOk()->assertJsonPath('data.provider_topup_id', '1619668');
+        $this->assertSame('success', $complete->fresh()->status);
+        $this->assertSame('1619667', $owner->fresh()->provider_topup_id);
+        $this->assertSame('success', $owner->fresh()->status);
+        $this->assertDatabaseCount('transactions', 1);
+        $this->assertDatabaseCount('audit_logs', 2);
+    }
+
+    public function test_without_a_duplicate_only_bound_ambiguous_journal_allows_resolution(): void
     {
         $this->manager();
         foreach ([null, 0, 2] as $state) {

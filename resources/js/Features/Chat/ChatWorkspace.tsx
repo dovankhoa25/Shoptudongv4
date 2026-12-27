@@ -294,15 +294,19 @@ const statusStyles: Record<ChatConversation['status'], string> = {
     closed: 'bg-slate-100 text-slate-600 ring-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700',
 };
 
+const timeFormatter = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit' });
+const dateTimeFormatter = new Intl.DateTimeFormat('vi-VN', {
+    day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit',
+});
+const vndFormatter = new Intl.NumberFormat('vi-VN');
+
 function formatTime(value?: string | null): string {
     if (!value) return '';
     const date = new Date(value);
     const today = new Date();
     const sameDay = date.toDateString() === today.toDateString();
 
-    return new Intl.DateTimeFormat('vi-VN', sameDay
-        ? { hour: '2-digit', minute: '2-digit' }
-        : { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date);
+    return (sameDay ? timeFormatter : dateTimeFormatter).format(date);
 }
 
 function errorMessage(error: unknown): string {
@@ -323,7 +327,7 @@ function formatFileSize(bytes: number): string {
 }
 
 function formatVnd(amount: number): string {
-    return `${new Intl.NumberFormat('vi-VN').format(Math.max(0, amount))}đ`;
+    return `${vndFormatter.format(Math.max(0, amount))}đ`;
 }
 
 function chatUserName(user?: ChatUser | null, fallback = 'Hỗ trợ'): string {
@@ -1266,7 +1270,7 @@ export default function ChatWorkspace({
     const [selected, setSelected] = useState<ChatConversation | null>(null);
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const publicMessages = useMemo(() => messages.filter(message => !message.is_internal), [messages]);
-    const latestSeenMessageId = latestReadCustomerMessageId(publicMessages);
+    const latestSeenMessageId = useMemo(() => latestReadCustomerMessageId(publicMessages), [publicMessages]);
     const [internalNotes, setInternalNotes] = useState<ChatMessage[]>([]);
     const [internalNotesHasMore, setInternalNotesHasMore] = useState(false);
     const [internalNotesNextBefore, setInternalNotesNextBefore] = useState<number | null>(null);
@@ -1991,8 +1995,10 @@ export default function ChatWorkspace({
             const normalizedInternalNotes = mode === 'agent'
                 ? mergeMessages(
                     internalNotesRef.current.filter(note => note.id < 0 && note.conversation_id === conversationId),
-                    [...(response.data.internal_notes ?? []),
-                        ...(response.data.data.pinned_note ? [response.data.data.pinned_note] : [])],
+                    [
+                        ...(response.data.internal_notes ?? []),
+                        ...(response.data.data.pinned_note ? [response.data.data.pinned_note] : []),
+                    ],
                 )
                 : [];
             internalNotesRef.current = normalizedInternalNotes;
@@ -2601,26 +2607,18 @@ export default function ChatWorkspace({
         updateConversationFromMessage(incoming, event.conversation);
         if (selectedIdRef.current === incoming.conversation_id) {
             if (incoming.is_internal) {
-                setInternalNotes(previous => {
-                    const alreadyTracked = previous.some(note => (
-                        (incoming.id > 0 && note.id === incoming.id)
-                        || (incoming.client_message_id && note.client_message_id === incoming.client_message_id)
-                    ));
-                    const next = mergeMessages(previous, incoming);
-                    internalNotesRef.current = next;
-
-                    if (!alreadyTracked) {
-                        const current = selectedRef.current;
-                        if (current?.id === incoming.conversation_id) {
-                            commitSelected({
-                                ...current,
-                                internal_notes_count: (current.internal_notes_count ?? previous.filter(note => note.id > 0).length) + 1,
-                            });
-                        }
-                    }
-
-                    return next;
-                });
+                const previous = internalNotesRef.current;
+                const current = selectedRef.current;
+                if (current?.id === incoming.conversation_id && !previous.some(note => note.id === incoming.id)) {
+                    // Optimistic notes have a negative ID and aren't in the server count yet.
+                    commitSelected({
+                        ...current,
+                        internal_notes_count: (current.internal_notes_count ?? previous.filter(note => note.id > 0).length) + 1,
+                    });
+                }
+                const next = mergeMessages(previous, incoming);
+                internalNotesRef.current = next;
+                setInternalNotes(next);
                 if (!isMessageMine(incoming, currentUserId)) scheduleMarkRead(incoming.conversation_id, incoming.id);
                 return;
             }
@@ -2947,13 +2945,11 @@ export default function ChatWorkspace({
                 attachments: messageAttachments(response.data.data),
                 reactions: messageReactions(response.data.data),
             };
-            if (selectedIdRef.current === conversationId) {
-                setMessages(previous => {
-                    const next = mergeMessages(previous, sent);
-                    messagesRef.current = next;
-                    return next;
-                });
-            }
+            setMessages(previous => {
+                const next = mergeMessages(previous, sent);
+                messagesRef.current = next;
+                return next;
+            });
             const responseConversation = response.data.conversation;
             const responseSummary: ChatConversationRealtimeSummary = responseConversation
                 ? {
@@ -2991,21 +2987,15 @@ export default function ChatWorkspace({
             pendingSendRef.current = null;
             const failedMessage: ChatMessage = { ...optimisticMessage, delivery_state: 'failed', delivery_progress: undefined };
             failedSendsRef.current.set(pendingSend.clientMessageId, { body, images, isInternal, signature });
-            if (selectedIdRef.current === conversationId) {
-                setMessages(previous => {
-                    const next = previous.map(message => (
-                        message.client_message_id === pendingSend.clientMessageId
-                            ? failedMessage
-                            : message
-                    ));
-                    messagesRef.current = next;
-                    return next;
-                });
+            setMessages(previous => {
+                const next = previous.map(message => message.id === optimisticMessage.id ? failedMessage : message);
+                messagesRef.current = next;
+                return next;
+            });
+            // Keep attachments from a failed send out of a new draft. They remain available on Retry.
+            if (!composerRef.current?.value) {
                 setDraft(current => current || body);
-                setPendingImages(current => [
-                    ...current,
-                    ...images.filter(image => !current.some(candidate => candidate.id === image.id)),
-                ].slice(0, CHAT_IMAGE_MAX_COUNT));
+                setPendingImages(current => current.length ? current : images);
             }
             if (conversationBeforeSend) {
                 const currentConversation = conversationsRef.current.find(item => item.id === conversationId);

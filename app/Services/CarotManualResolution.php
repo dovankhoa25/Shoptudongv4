@@ -35,6 +35,44 @@ final class CarotManualResolution
         ], 409);
     }
 
+    private static function confirmedReceipt(CarotRecharge $order): ?string
+    {
+        if ($order->status !== CarotRecharge::STATUS_PENDING || $order->providerTopupId() !== null
+            || !$order->relationLoaded('toolAttempt')) {
+            return null;
+        }
+        $journal = $order->toolAttempt?->journal;
+        if (($journal['State'] ?? null) !== 2) {
+            return null;
+        }
+        // TransactionCode is the legacy name for the same provider receipt in the tool journal.
+        $id = $journal['ProviderTopupId'] ?? $journal['TransactionCode'] ?? null;
+        return is_string($id) && strlen($id) <= 191 && ctype_digit($id) ? $id : null;
+    }
+
+    /** Resolve a page of pending receipts with at most one lookup on the unique TOPUP index. */
+    public static function loadReceiptOwners(iterable $orders, bool $lock = false): void
+    {
+        $candidates = [];
+        $ids = [];
+        foreach ($orders as $order) {
+            $receipt = self::confirmedReceipt($order);
+            if ($receipt !== null) {
+                $candidates[] = [$order, $receipt];
+                $ids[] = $receipt;
+            }
+        }
+        if (!$ids) {
+            return;
+        }
+        $owners = CarotRecharge::whereIn('provider_topup_id', array_unique($ids))
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->get(['id', 'provider_topup_id'])->keyBy('provider_topup_id');
+        foreach ($candidates as [$order, $receipt]) {
+            $order->setRelation('receiptOwner', $owners->get($receipt));
+        }
+    }
+
     public static function context(CarotRecharge $order): array
     {
         $attempt = $order->relationLoaded('toolAttempt') ? $order->toolAttempt : null;
@@ -45,8 +83,19 @@ final class CarotManualResolution
         $state = !$attempt ? 'none' : (!$valid ? 'invalid' : match ($journal['State']) {
             0 => 'submitting', 1 => 'ambiguous', 2 => 'confirmed',
         });
+        $conflict = [];
+        if ($state === 'confirmed' && ($receipt = self::confirmedReceipt($order)) !== null) {
+            if (!$order->relationLoaded('receiptOwner')) {
+                self::loadReceiptOwners([$order]);
+            }
+            $owner = $order->getRelation('receiptOwner');
+            if ($owner && $owner->id !== $order->id && $owner->provider_topup_id === $receipt) {
+                $conflict = ['conflicting_order_id' => (int) $owner->id, 'conflicting_provider_topup_id' => $receipt];
+            }
+        }
         return ['state' => $state,
-            'can_resolve' => $order->status === CarotRecharge::STATUS_PENDING && $state === 'ambiguous',
+            ...$conflict,
+            'can_resolve' => $order->status === CarotRecharge::STATUS_PENDING && ($state === 'ambiguous' || $conflict !== []),
             'submitted_at' => $valid && is_string($journal['SubmissionStartedAtUtc'] ?? null) ? $journal['SubmissionStartedAtUtc'] : null,
             'message' => $valid && is_string($journal['Message'] ?? null) ? mb_substr($journal['Message'], 0, 1000) : null];
     }
@@ -71,8 +120,11 @@ final class CarotManualResolution
                 }
                 throw new HttpResponseException(self::resolvedResponse($order));
             }
-            abort_unless(self::context($order)['can_resolve'], 409,
-                'Chỉ xử lý đơn đang chờ có kết quả nạp chưa xác định. Đơn đang nạp hoặc đã xác nhận cần chờ tool cập nhật.');
+            // Recheck ownership under lock, even if the admin opened the form before a concurrent update.
+            self::loadReceiptOwners([$order], true);
+            $context = self::context($order);
+            abort_unless($context['can_resolve'], 409,
+                'Chỉ xử lý đơn đang chờ đối soát hoặc có ID TOPUP đã gắn với đơn khác.');
             $old = $order->only(['status', 'message', 'processed_at', 'provider_topup_id', 'provider_balance_after']);
             if ($payload['action'] === 'refund') {
                 abort_if($order->providerTopupId() !== null, 409, 'Đơn đã có ID TOPUP. Cần đối chiếu trước khi hoàn tiền.');
@@ -108,7 +160,9 @@ final class CarotManualResolution
                 'new_values' => json_encode($order->only(['status', 'message', 'processed_at', 'provider_topup_id', 'provider_balance_after']), JSON_THROW_ON_ERROR),
                 'meta' => json_encode(['request_hash' => $hash, 'provider_checked' => true,
                     'comment' => $payload['message'], 'refund_amount' => $payload['action'] === 'refund' ? $order->chargedAmount() : 0,
-                    'tool_attempt_key' => $attempt->attempt_key, 'tool_state' => 1], JSON_THROW_ON_ERROR),
+                    'tool_attempt_key' => $attempt->attempt_key, 'tool_state' => $attempt->journal['State'],
+                    ...array_intersect_key($context, array_flip(['conflicting_order_id', 'conflicting_provider_topup_id'])),
+                ], JSON_THROW_ON_ERROR),
                 'ip_address' => $ip, 'user_agent' => $userAgent === null ? null : mb_substr($userAgent, 0, 2000),
                 'created_at' => now(), 'updated_at' => now(),
             ]);

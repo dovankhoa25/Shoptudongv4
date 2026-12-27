@@ -47,6 +47,7 @@ function setup() {
             return new Promise((resolve, reject) => requests.push({ url, data, config, resolve, reject }));
         } } },
         selected, selectedRef: ref(selected), selectedIdRef: ref(15), conversationsRef: ref([]),
+        composerRef: ref({ get value() { return context.draft; } }),
         mode: 'agent', baseUrl: '/admin/chat', currentUserId: agent.id, props: { auth: { user: agent } },
         draft: '', internalNoteDraft: '', pendingImages: [], publicMessages: [], internalNotes: [], canWriteInternalNote: true,
         messagesRef: ref([]), internalNotesRef: ref([]), optimisticMessageIdRef: ref(-1),
@@ -56,7 +57,7 @@ function setup() {
             if (message.id > 0) context.seenRealtimeMessageIdsRef.current.add(message.id);
             context.preview = message;
         },
-        commitSelected() {}, scheduleMarkRead() {}, setEmojiPickerOpen() {},
+        commitSelected(value) { context.selectedRef.current = value; }, scheduleMarkRead() {}, setEmojiPickerOpen() {},
     };
     for (const key of ['draft', 'internalNoteDraft', 'pendingImages', 'publicMessages', 'internalNotes', 'error', 'internalNoteError']) {
         const setter = key === 'publicMessages' ? 'setMessages' : 'set' + key[0].toUpperCase() + key.slice(1);
@@ -132,10 +133,13 @@ test('a failed upload can be retried with its original ID and releases the previ
     ui.localImageUrlsRef.current.add('blob:1');
     const first = ui.sendMessage();
     assert.ok(requests[0].config.timeout > 0);
+    ui.draft = 'Tin mới không kèm ảnh';
     requests[0].reject(new Error('timeout'));
     await first;
     assert.equal(ui.sending, false);
     assert.equal(ui.publicMessages[0].delivery_state, 'failed');
+    assert.equal(ui.pendingImages.length, 0);
+    assert.equal(ui.draft, 'Tin mới không kèm ảnh');
     assert.deepEqual(released, []);
     ui.retryFailedMessage(ui.publicMessages[0]);
     assert.equal(saved(0).client_message_id, saved(1).client_message_id);
@@ -145,6 +149,7 @@ test('a failed upload can be retried with its original ID and releases the previ
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(ui.publicMessages.length, 1);
     assert.equal(ui.publicMessages[0].delivery_progress, undefined);
+    assert.equal(ui.draft, 'Tin mới không kèm ảnh');
     assert.equal(ui.sending, false);
     assert.deepEqual(released, ['blob:1']);
 });
@@ -157,6 +162,8 @@ test('internal notes and public messages have independent confirmations', async 
     const note = ui.sendInternalNote({ preventDefault() {} });
     assert.equal(ui.sendingInternalNote, true);
     echo(saved(1));
+    echo(saved(1));
+    assert.equal(ui.selectedRef.current.internal_notes_count, 1);
     assert.equal(ui.sendingInternalNote, false);
     assert.equal(ui.sending, true);
     ui.internalNoteDraft = 'Bản nháp mới';
@@ -167,4 +174,17 @@ test('internal notes and public messages have independent confirmations', async 
     requests[0].resolve({ data: { data: saved(0) } });
     await send;
     assert.equal(ui.sending, false);
+});
+
+test('switching conversations isolates a late failure from the new composer', async () => {
+    const { ui, requests } = setup();
+    ui.draft = 'Tin trước';
+    const old = ui.sendMessage();
+    ui.selectedIdRef.current = 16;
+    ui.draft = 'Khách khác';
+    requests[0].reject(new Error('timeout'));
+    await old;
+    assert.equal(ui.error, null);
+    assert.equal(ui.draft, 'Khách khác');
+    assert.equal(ui.failedSendsRef.current.size, 0);
 });

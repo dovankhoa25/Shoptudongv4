@@ -31,6 +31,7 @@ class CarotRechargeController extends Controller
         $recharges = $query->orderBy($sortBy, $sortOrder)
             ->paginate(20)
             ->withQueryString();
+        CarotManualResolution::loadReceiptOwners($recharges->getCollection());
 
         return Inertia::render('Admin/CarotRecharges/Index', [
             'recharges' => CarotRechargeResource::collection($recharges),

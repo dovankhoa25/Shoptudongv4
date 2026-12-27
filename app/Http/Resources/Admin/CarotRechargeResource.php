@@ -9,6 +9,12 @@ class CarotRechargeResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
+        $context = \App\Services\CarotManualResolution::context($this->resource);
+        $message = $this->message;
+        if (isset($context['conflicting_order_id'])) {
+            $message = trim("ID TOPUP {$context['conflicting_provider_topup_id']} đã gắn với đơn #{$context['conflicting_order_id']}. "
+                ."Kiểm tra lịch sử nhà cung cấp của cả hai đơn trước khi xác nhận hoàn thành hoặc hoàn tiền. {$message}");
+        }
         return [
             'id' => $this->id,
             'transaction_code' => $this->transaction_code,
@@ -27,8 +33,8 @@ class CarotRechargeResource extends JsonResource
             'carot' => (int) $this->carot,
             'status' => $this->status,
             'status_label' => $this->statusLabel(),
-            'reconciliation' => \App\Services\CarotManualResolution::context($this->resource),
-            'message' => $this->message,
+            'reconciliation' => $context,
+            'message' => $message,
             'api_response' => $this->api_response,
             'processed_at' => $this->processed_at?->toDateTimeString(),
             'created_at' => $this->created_at?->toDateTimeString(),
