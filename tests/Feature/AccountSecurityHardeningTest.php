@@ -9,6 +9,7 @@ use App\Services\GoogleAuthService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use Laravel\Passport\Passport;
@@ -75,7 +76,22 @@ class AccountSecurityHardeningTest extends TestCase
         }
         $this->assertFalse(Validator::make(['username' => 'người_dùng.123'], ['username' => new \App\Rules\AccountUsername])->fails());
         $this->postJson('/register', ['username' => '<img src=x>', 'password' => 'password123', 'password_confirmation' => 'password123'])->assertUnprocessable();
-        $this->postJson('/api/auth/register', ['username' => '<img src=x>', 'password' => 'password123', 'password_confirmation' => 'password123'])->assertUnprocessable()->assertJsonValidationErrors('username');
+
+        config([
+            'cors.static_allowed_origins' => ['https://shophhp.net'],
+            'services.turnstile.site_key' => 'test-site-key',
+            'services.turnstile.secret' => 'test-secret',
+        ]);
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://challenges.cloudflare.com/turnstile/v0/siteverify' => Http::response([
+                'success' => true, 'hostname' => 'shophhp.net', 'action' => 'register',
+            ]),
+        ]);
+        $this->withHeader('Origin', 'https://shophhp.net')->postJson('/api/auth/register', [
+            'username' => '<img src=x>', 'password' => 'password123',
+            'password_confirmation' => 'password123', 'captcha' => 'test-registration',
+        ])->assertUnprocessable()->assertJsonValidationErrors('username');
     }
 
     public function test_banned_api_and_web_sessions_cannot_read_or_write_profile(): void

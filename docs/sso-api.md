@@ -110,7 +110,7 @@ as a build-time fallback.
 | POST endpoint | JSON fields in addition to `client_id` |
 | --- | --- |
 | `/api/auth/browser/login` | `login`, `password` |
-| `/api/auth/browser/register` | The existing registration fields |
+| `/api/auth/browser/register` | Registration fields and `captcha` (a fresh Turnstile token for `register`) |
 | `/api/auth/browser/google`, `/api/auth/browser/facebook` | The existing provider access token |
 | `/api/auth/browser/refresh`, `/api/auth/browser/logout` | None |
 
@@ -130,7 +130,7 @@ Do not enable direct login for third-party websites.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/auth/register` | Register and return a token pair |
+| `POST` | `/api/auth/register` | Register with [Turnstile](turnstile.md) and return a token pair |
 | `POST` | `/api/auth/login` | Direct login and return a token pair |
 | `POST` | `/api/auth/refresh` | Rotate the refresh token |
 | `POST` | `/api/auth/forgot-password` | Email a password reset link |

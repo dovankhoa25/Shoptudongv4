@@ -21,9 +21,9 @@ class CardRechargeApiTest extends TestCase
 {
     use RefreshDatabase;
 
-    private const VERIFY_URL = 'https://www.google.com/recaptcha/api/siteverify';
+    private const VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 
-    private const CAPTCHA_SUCCESS = ['success' => true, 'hostname' => '123nick.com'];
+    private const CAPTCHA_SUCCESS = ['success' => true, 'hostname' => '123nick.com', 'action' => 'recharge_card'];
 
     protected function setUp(): void
     {
@@ -33,7 +33,8 @@ class CardRechargeApiTest extends TestCase
 
         Http::preventStrayRequests();
         config()->set('cors.static_allowed_origins', ['https://123nick.com']);
-        config()->set('services.recaptcha.secret', 'test-captcha-secret');
+        config()->set('services.turnstile.site_key', 'test-captcha-public');
+        config()->set('services.turnstile.secret', 'test-captcha-secret');
         config()->set('services.card_partner.url', 'https://partner.test/charging');
         config()->set('services.card_partner.id', 'partner-id');
         config()->set('services.card_partner.key', 'partner-secret');
@@ -55,31 +56,61 @@ class CardRechargeApiTest extends TestCase
 
     #[TestWith(['/api/recharge/card'])]
     #[TestWith(['/api/charge'])]
+    public function test_missing_or_malformed_captcha_is_rejected_locally(string $url): void
+    {
+        $payload = $this->prepareCardSubmission();
+        Http::fake();
+
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('captcha');
+        foreach ([' ', ['invalid'], str_repeat('x', 2049)] as $badInput) {
+            $this->postJson($url, $payload + ['captcha' => $badInput])
+                ->assertUnprocessable()->assertJsonValidationErrors('captcha');
+        }
+        Http::assertNothingSent();
+        $this->assertDatabaseCount('cards', 0);
+    }
+
+    #[TestWith(['/api/recharge/card'])]
+    #[TestWith(['/api/charge'])]
     public function test_card_requires_a_valid_captcha_before_contacting_partner(string $url): void
     {
         $payload = $this->prepareCardSubmission();
         Http::fakeSequence(self::VERIFY_URL)
             ->push(['success' => false, 'error-codes' => ['invalid-input-response']])
             ->push(['success' => false, 'error-codes' => ['timeout-or-duplicate']])
-            ->push(['success' => true, 'hostname' => '123nick.com.example.test']);
+            ->push(['success' => true, 'hostname' => '123nick.com.example.test', 'action' => 'recharge_card']);
 
-        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('captcha');
-        foreach ([' ', ['invalid'], str_repeat('x', 4097)] as $badInput) {
-            $this->postJson($url, $payload + ['captcha' => $badInput])
-                ->assertUnprocessable()->assertJsonValidationErrors('captcha');
-        }
-        Http::assertNothingSent();
-
-        foreach (['invalid-token', 'expired-token', 'wrong-host-token'] as $token) {
+        foreach (['invalid-token' => 'không hợp lệ', 'expired-token' => 'đã hết hạn', 'wrong-host-token' => 'tên miền'] as $token => $message) {
             $this->postJson($url, $payload + ['captcha' => $token])
-                ->assertUnprocessable()->assertJsonValidationErrors('captcha');
+                ->assertUnprocessable()->assertJsonValidationErrors('captcha')
+                ->assertJsonPath('message', fn (string $actual) => str_contains($actual, $message));
         }
 
         Http::assertSentInOrder([self::VERIFY_URL, self::VERIFY_URL, self::VERIFY_URL]);
         $this->assertDatabaseCount('cards', 0);
     }
 
-    public function test_captcha_from_a_registered_shop_is_verified_again_for_each_card(): void
+    #[TestWith(['register', '123nick.com'])]
+    #[TestWith([null, '123nick.com'])]
+    #[TestWith(['recharge_card', 'shophhp.net'])]
+    public function test_turnstile_token_must_match_the_card_action_and_request_origin(?string $action, string $hostname): void
+    {
+        config()->set('cors.static_allowed_origins', ['https://123nick.com', 'https://shophhp.net']);
+        Http::fake([
+            self::VERIFY_URL => Http::response(array_filter([
+                'success' => true, 'action' => $action, 'hostname' => $hostname,
+            ])),
+        ]);
+
+        $payload = $this->prepareCardSubmission() + ['captcha' => 'different-context'];
+        $this->postJson('/api/recharge/card', $payload, ['Origin' => 'https://123nick.com'])
+            ->assertUnprocessable()->assertJsonValidationErrors('captcha');
+
+        Http::assertSentInOrder([self::VERIFY_URL]);
+        $this->assertDatabaseCount('cards', 0);
+    }
+
+    public function test_turnstile_token_from_a_registered_shop_cannot_be_replayed_on_the_other_endpoint(): void
     {
         $client = app(ClientRepository::class)->createAuthorizationCodeGrantClient(
             'Registered shop', ['https://vanghhp.vn'], false, User::factory()->create(),
@@ -90,20 +121,23 @@ class CardRechargeApiTest extends TestCase
         ])->save();
 
         Http::fake([
-            self::VERIFY_URL => Http::sequence()
-                ->push(['success' => true, 'hostname' => 'vanghhp.vn'])
-                ->push(['success' => false, 'error-codes' => ['timeout-or-duplicate']]),
+            self::VERIFY_URL => Http::response(['success' => true, 'hostname' => 'vanghhp.vn', 'action' => 'recharge_card']),
             'https://partner.test/charging' => Http::response(['status' => 99]),
         ]);
 
         $payload = $this->prepareCardSubmission() + ['captcha' => 'single-use'];
+        $this->withHeader('Origin', 'https://vanghhp.vn');
         $this->postJson('/api/recharge/card', $payload)->assertCreated();
         $payload['card_code'] = 'SECOND12345';
         $payload['card_serial'] = 'SECOND67890';
         $this->postJson('/api/charge', $payload)->assertUnprocessable()->assertJsonValidationErrors('captcha');
 
-        Http::assertSentInOrder([self::VERIFY_URL, 'https://partner.test/charging', self::VERIFY_URL]);
+        Http::assertSentInOrder([self::VERIFY_URL, 'https://partner.test/charging']);
         $this->assertDatabaseCount('cards', 1);
+
+        $payload['captcha'] = 'fresh-token';
+        $this->postJson('/api/charge', $payload)->assertCreated();
+        $this->assertDatabaseCount('cards', 2);
     }
 
     public function test_card_is_not_submitted_when_captcha_is_unavailable(): void
@@ -117,7 +151,7 @@ class CardRechargeApiTest extends TestCase
 
         foreach (['network', 'gateway', 'bad-secret', 'malformed'] as $token) {
             $this->postJson('/api/recharge/card', $payload + ['captcha' => $token])
-                ->assertServiceUnavailable();
+                ->assertServiceUnavailable()->assertJsonPath('error_code', 'CAPTCHA_UNAVAILABLE');
         }
 
         Http::assertSequencesAreEmpty();
@@ -125,13 +159,47 @@ class CardRechargeApiTest extends TestCase
         $this->assertDatabaseCount('cards', 0);
     }
 
-    public function test_card_is_not_submitted_without_a_captcha_secret(): void
+    public function test_turnstile_internal_error_is_reported_without_exposing_provider_details(): void
     {
-        config()->set('services.recaptcha.secret', '');
+        Log::spy();
+        $payload = $this->prepareCardSubmission();
+        Http::fake([
+            self::VERIFY_URL => Http::response(['success' => false, 'error-codes' => ['internal-error']]),
+        ]);
+
+        foreach (['/api/charge', '/api/recharge/card'] as $index => $endpoint) {
+            $this->postJson($endpoint, $payload + ['captcha' => 'test-token-'.$index])->assertServiceUnavailable()
+                ->assertJsonPath('error_code', 'CAPTCHA_UNAVAILABLE')
+                ->assertDontSee('internal-error')->assertDontSee('test-token')->assertDontSee('test-captcha-secret');
+        }
+
+        Log::shouldHaveReceived('warning')->once()->with('Turnstile unavailable', ['reason' => 'verification']);
+        Http::assertSentInOrder([self::VERIFY_URL, self::VERIFY_URL]);
+        $this->assertDatabaseCount('cards', 0);
+    }
+
+    public function test_turnstile_configuration_exposes_only_the_current_public_key(): void
+    {
+        foreach (['site-key-1', 'site-key-2'] as $key) {
+            config()->set('services.turnstile.site_key', $key);
+            $response = $this->getJson('/api/turnstile')->assertOk()->assertExactJson(['site_key' => $key]);
+            $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
+        }
+    }
+
+    #[TestWith(['', 'test-captcha-secret'])]
+    #[TestWith(['test-captcha-public', ''])]
+    #[TestWith(['test-captcha-secret', 'test-captcha-secret'])]
+    public function test_missing_or_misconfigured_turnstile_keys_prevent_card_submission(string $siteKey, string $secret): void
+    {
+        config()->set('services.turnstile.site_key', $siteKey);
+        config()->set('services.turnstile.secret', $secret);
         Http::fake();
 
+        $this->getJson('/api/turnstile')->assertServiceUnavailable()
+            ->assertJsonMissingPath('site_key')->assertDontSee('test-captcha-secret');
         $this->postJson('/api/charge', $this->prepareCardSubmission() + ['captcha' => 'test-token'])
-            ->assertServiceUnavailable();
+            ->assertServiceUnavailable()->assertJsonPath('error_code', 'CAPTCHA_UNAVAILABLE');
 
         Http::assertNothingSent();
         $this->assertDatabaseCount('cards', 0);
@@ -184,9 +252,10 @@ class CardRechargeApiTest extends TestCase
                 && $request->method() === 'POST' && $request->isForm()
                 && $request['secret'] === 'test-captcha-secret'
                 && $request['response'] === 'valid-token'
-                && ! isset($request['card_code']) && ! isset($request['card_serial']),
+                && array_diff(array_keys($request->data()), ['secret', 'response', 'remoteip', 'idempotency_key']) === [],
             fn (Request $request): bool => $request->url() === 'https://partner.test/charging'
-                && ! isset($request['captcha'])
+                && ! str_contains($request->body(), 'valid-token')
+                && ! str_contains($request->body(), 'test-captcha-secret')
                 && $request['request_id'] === $card->id
                 && $request['partner_id'] === 'partner-id'
                 && $request['sign'] === md5('partner-secret1234567890SERIAL123456'),

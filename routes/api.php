@@ -31,12 +31,13 @@ use App\Http\Controllers\Api\Profile\UserController;
 use App\Http\Controllers\Api\RechargeController;
 use App\Http\Controllers\Api\ServerController;
 use App\Http\Controllers\Api\ServiceOrderController;
+use App\Http\Controllers\Api\TurnstileController;
 use App\Http\Controllers\Api\WebhookController;
 use App\Http\Controllers\ChatController;
 use App\Http\Controllers\ChatRealtimeChannelController;
 use App\Http\Middleware\EnsureSsoAdmin;
 use App\Http\Middleware\LogCardPartnerCallbackAttempt;
-use App\Http\Middleware\VerifyRecaptcha;
+use App\Http\Middleware\VerifyTurnstile;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\Route;
@@ -58,7 +59,7 @@ Route::prefix('auth')->group(function (): void {
         ->middleware('throttle:10,1');
 
     Route::post('/register', [RegisterController::class, 'store'])
-        ->middleware('throttle:10,1');
+        ->middleware(['throttle:10,1', VerifyTurnstile::class.':register']);
     Route::post('/login', [LoginController::class, 'store'])
         ->middleware('throttle:10,1');
     Route::post('/forgot-password', [PasswordResetController::class, 'sendLink'])
@@ -71,7 +72,8 @@ Route::prefix('auth')->group(function (): void {
     Route::prefix('browser')->name('api.browser-auth.')->group(function (): void {
         Route::middleware(['throttle:10,1', UseBrowserAuthCookie::class])->group(function (): void {
             Route::post('/login', [LoginController::class, 'store']);
-            Route::post('/register', [RegisterController::class, 'store']);
+            Route::post('/register', [RegisterController::class, 'store'])
+                ->middleware(VerifyTurnstile::class.':register');
             Route::post('/google', GoogleLoginController::class);
             Route::post('/facebook', FacebookLoginController::class);
         });
@@ -87,6 +89,7 @@ Route::post('/broadcasting/auth', function (Request $request) {
 })->middleware(['auth:api', 'throttle:realtime-auth']);
 
 Route::middleware('throttle:public-read')->group(function (): void {
+    Route::get('/turnstile', TurnstileController::class);
     Route::get('/carot/pricing', [CarotRechargeController::class, 'pricing']);
     Route::get('/card-types', [CardTypeController::class, 'index']);
     Route::get('/game-types-with-categories', [CategoryController::class, 'index']);
@@ -258,7 +261,7 @@ Route::middleware(['auth:api', 'unlocked.user', 'throttle:authenticated-api'])->
     Route::middleware([
         CheckToken::using('balance:deposit'),
         'throttle:balance-deposit',
-        VerifyRecaptcha::class,
+        VerifyTurnstile::class.':recharge_card',
     ])->group(function (): void {
         Route::post('/recharge/card', [RechargeController::class, 'store']);
         Route::post('/charge', [RechargeController::class, 'store']);

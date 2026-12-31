@@ -22,11 +22,14 @@ class OriginIpErrorResponseTest extends TestCase
 
     public function test_card_submission_does_not_return_infrastructure_exception_details(): void
     {
-        config()->set('services.recaptcha.secret', 'test-captcha-secret');
+        config()->set('services.turnstile.site_key', 'test-captcha-public');
+        config()->set('services.turnstile.secret', 'test-captcha-secret');
         config()->set('cors.static_allowed_origins', ['https://123nick.com']);
         Http::preventStrayRequests();
         Http::fake([
-            'https://www.google.com/recaptcha/api/siteverify' => Http::response(['success' => true, 'hostname' => '123nick.com']),
+            'https://challenges.cloudflare.com/turnstile/v0/siteverify' => Http::response([
+                'success' => true, 'hostname' => '123nick.com', 'action' => 'recharge_card',
+            ]),
         ]);
         CardType::create(['telco' => 'viettel', 'discount_rate' => 20, 'status' => true]);
         Passport::actingAs(User::factory()->create(), ['balance:deposit']);

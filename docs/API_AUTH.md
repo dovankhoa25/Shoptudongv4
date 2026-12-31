@@ -15,6 +15,10 @@ Backend chỉ chấp nhận nếu client là first-party, `allows_direct_login =
 
 Rate limit: 10 request/phút.
 
+Cả `/api/auth/register` và `/api/auth/browser/register` đều yêu cầu token Cloudflare Turnstile.
+Lấy `site_key` từ `GET /api/turnstile`, hiển thị widget với `action` là `register` và truyền token qua trường `captcha`.
+Sau mỗi lần gửi, lấy token mới trước khi thử lại. Xem [cách cấu hình ba shop](turnstile.md).
+
 **Request**
 ```json
 {
@@ -22,6 +26,7 @@ Rate limit: 10 request/phút.
   "email": "player@example.com",
   "password": "12345678",
   "password_confirmation": "12345678",
+  "captcha": "<turnstile-token>",
   "client_id": "<uuid>"
 }
 ```

@@ -32,3 +32,6 @@
 
 0.2.7.1
 - update captcha nạp thẻ
+
+0.2.8
+-TURNSTILE
