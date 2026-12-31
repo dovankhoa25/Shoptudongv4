@@ -12,12 +12,18 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Laravel\Passport\ClientRepository;
 use Laravel\Passport\Passport;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class CardRechargeApiTest extends TestCase
 {
     use RefreshDatabase;
+
+    private const VERIFY_URL = 'https://www.google.com/recaptcha/api/siteverify';
+
+    private const CAPTCHA_SUCCESS = ['success' => true, 'hostname' => '123nick.com'];
 
     protected function setUp(): void
     {
@@ -25,15 +31,116 @@ class CardRechargeApiTest extends TestCase
         // Simulate the real connection arriving through an allowed Cloudflare edge.
         $this->withServerVariables(['REMOTE_ADDR' => '173.245.48.5']);
 
+        Http::preventStrayRequests();
+        config()->set('cors.static_allowed_origins', ['https://123nick.com']);
+        config()->set('services.recaptcha.secret', 'test-captcha-secret');
         config()->set('services.card_partner.url', 'https://partner.test/charging');
         config()->set('services.card_partner.id', 'partner-id');
         config()->set('services.card_partner.key', 'partner-secret');
         Event::fake([UserEvent::class]);
     }
 
+    private function prepareCardSubmission(): array
+    {
+        CardType::create(['telco' => 'viettel', 'discount_rate' => 20, 'status' => true]);
+        Passport::actingAs(User::factory()->create(), ['balance:deposit']);
+
+        return [
+            'telco' => 'viettel',
+            'amount' => 100000,
+            'card_code' => '1234567890',
+            'card_serial' => 'SERIAL123456',
+        ];
+    }
+
+    #[TestWith(['/api/recharge/card'])]
+    #[TestWith(['/api/charge'])]
+    public function test_card_requires_a_valid_captcha_before_contacting_partner(string $url): void
+    {
+        $payload = $this->prepareCardSubmission();
+        Http::fakeSequence(self::VERIFY_URL)
+            ->push(['success' => false, 'error-codes' => ['invalid-input-response']])
+            ->push(['success' => false, 'error-codes' => ['timeout-or-duplicate']])
+            ->push(['success' => true, 'hostname' => '123nick.com.example.test']);
+
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('captcha');
+        foreach ([' ', ['invalid'], str_repeat('x', 4097)] as $badInput) {
+            $this->postJson($url, $payload + ['captcha' => $badInput])
+                ->assertUnprocessable()->assertJsonValidationErrors('captcha');
+        }
+        Http::assertNothingSent();
+
+        foreach (['invalid-token', 'expired-token', 'wrong-host-token'] as $token) {
+            $this->postJson($url, $payload + ['captcha' => $token])
+                ->assertUnprocessable()->assertJsonValidationErrors('captcha');
+        }
+
+        Http::assertSentInOrder([self::VERIFY_URL, self::VERIFY_URL, self::VERIFY_URL]);
+        $this->assertDatabaseCount('cards', 0);
+    }
+
+    public function test_captcha_from_a_registered_shop_is_verified_again_for_each_card(): void
+    {
+        $client = app(ClientRepository::class)->createAuthorizationCodeGrantClient(
+            'Registered shop', ['https://vanghhp.vn'], false, User::factory()->create(),
+        );
+        $client->forceFill([
+            'is_first_party' => true,
+            'allowed_origins' => json_encode(['https://vanghhp.vn']),
+        ])->save();
+
+        Http::fake([
+            self::VERIFY_URL => Http::sequence()
+                ->push(['success' => true, 'hostname' => 'vanghhp.vn'])
+                ->push(['success' => false, 'error-codes' => ['timeout-or-duplicate']]),
+            'https://partner.test/charging' => Http::response(['status' => 99]),
+        ]);
+
+        $payload = $this->prepareCardSubmission() + ['captcha' => 'single-use'];
+        $this->postJson('/api/recharge/card', $payload)->assertCreated();
+        $payload['card_code'] = 'SECOND12345';
+        $payload['card_serial'] = 'SECOND67890';
+        $this->postJson('/api/charge', $payload)->assertUnprocessable()->assertJsonValidationErrors('captcha');
+
+        Http::assertSentInOrder([self::VERIFY_URL, 'https://partner.test/charging', self::VERIFY_URL]);
+        $this->assertDatabaseCount('cards', 1);
+    }
+
+    public function test_card_is_not_submitted_when_captcha_is_unavailable(): void
+    {
+        $payload = $this->prepareCardSubmission();
+        Http::fakeSequence(self::VERIFY_URL)
+            ->pushFailedConnection()
+            ->pushStatus(502)
+            ->push(['success' => false, 'error-codes' => ['invalid-input-secret']])
+            ->push('invalid JSON');
+
+        foreach (['network', 'gateway', 'bad-secret', 'malformed'] as $token) {
+            $this->postJson('/api/recharge/card', $payload + ['captcha' => $token])
+                ->assertServiceUnavailable();
+        }
+
+        Http::assertSequencesAreEmpty();
+        Http::assertNotSent(fn (Request $request): bool => $request->url() === 'https://partner.test/charging');
+        $this->assertDatabaseCount('cards', 0);
+    }
+
+    public function test_card_is_not_submitted_without_a_captcha_secret(): void
+    {
+        config()->set('services.recaptcha.secret', '');
+        Http::fake();
+
+        $this->postJson('/api/charge', $this->prepareCardSubmission() + ['captcha' => 'test-token'])
+            ->assertServiceUnavailable();
+
+        Http::assertNothingSent();
+        $this->assertDatabaseCount('cards', 0);
+    }
+
     public function test_user_submits_card_and_successful_callback_credits_discounted_amount_once(): void
     {
         Http::fake([
+            self::VERIFY_URL => Http::response(self::CAPTCHA_SUCCESS),
             'https://partner.test/charging' => Http::response([
                 'status' => 99,
                 'message' => 'Pending',
@@ -50,6 +157,7 @@ class CardRechargeApiTest extends TestCase
         Passport::actingAs($user, ['balance:deposit']);
 
         $response = $this->postJson('/api/recharge/card', [
+            'captcha' => 'valid-token',
             'telco' => 'VIETTEL',
             'amount' => '100000',
             'card_code' => '1234567890',
@@ -71,10 +179,18 @@ class CardRechargeApiTest extends TestCase
         $this->assertNotNull($card->partner_response_at);
         $this->assertNull($card->callback_received_at);
 
-        Http::assertSent(fn (Request $request): bool => $request->url() === 'https://partner.test/charging'
-            && $request['request_id'] === $card->id
-            && $request['partner_id'] === 'partner-id'
-            && $request['sign'] === md5('partner-secret1234567890SERIAL123456'));
+        Http::assertSentInOrder([
+            fn (Request $request): bool => $request->url() === self::VERIFY_URL
+                && $request->method() === 'POST' && $request->isForm()
+                && $request['secret'] === 'test-captcha-secret'
+                && $request['response'] === 'valid-token'
+                && ! isset($request['card_code']) && ! isset($request['card_serial']),
+            fn (Request $request): bool => $request->url() === 'https://partner.test/charging'
+                && ! isset($request['captcha'])
+                && $request['request_id'] === $card->id
+                && $request['partner_id'] === 'partner-id'
+                && $request['sign'] === md5('partner-secret1234567890SERIAL123456'),
+        ]);
 
         $callback = [
             'request_id' => $card->id,
@@ -123,6 +239,7 @@ class CardRechargeApiTest extends TestCase
     public function test_unknown_partner_status_is_failed_and_diagnostics_are_preserved(): void
     {
         Http::fake([
+            self::VERIFY_URL => Http::response(self::CAPTCHA_SUCCESS),
             'https://partner.test/charging' => Http::response([
                 'status' => 102,
                 'message' => 'INPUT_DATA_INCORRECT',
@@ -137,6 +254,7 @@ class CardRechargeApiTest extends TestCase
         Passport::actingAs(User::factory()->create(), ['balance:deposit']);
 
         $this->postJson('/api/recharge/card', [
+            'captcha' => 'valid-token',
             'telco' => 'viettel',
             'amount' => 100000,
             'card_code' => '9999999999',
@@ -165,6 +283,7 @@ class CardRechargeApiTest extends TestCase
     public function test_card_endpoints_validate_scope_active_telco_duplicate_and_signature(): void
     {
         Http::fake([
+            self::VERIFY_URL => Http::response(self::CAPTCHA_SUCCESS),
             'https://partner.test/charging' => Http::response(['status' => 99]),
         ]);
 
@@ -185,6 +304,7 @@ class CardRechargeApiTest extends TestCase
             ->assertJsonPath('data.0.telco', 'viettel');
 
         $payload = [
+            'captcha' => 'valid-token',
             'telco' => 'viettel',
             'amount' => 100000,
             'card_code' => '1234567890',
@@ -195,10 +315,12 @@ class CardRechargeApiTest extends TestCase
 
         Passport::actingAs(User::factory()->create(), ['profile:write']);
         $this->postJson('/api/charge', $payload)->assertForbidden();
+        Http::assertNothingSent();
 
         $user = User::factory()->create();
         Passport::actingAs($user, ['balance:deposit']);
         $this->postJson('/api/charge', $payload)->assertCreated();
+        $payload['captcha'] = 'new-valid-token';
         $this->postJson('/api/charge', $payload)
             ->assertUnprocessable()
             ->assertJsonValidationErrors('card_code');

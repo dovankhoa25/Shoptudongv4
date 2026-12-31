@@ -6,6 +6,7 @@ use App\Models\CardType;
 use App\Models\User;
 use App\Services\Deposit\CardRechargeService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Laravel\Passport\Passport;
 use Tests\TestCase;
 
@@ -21,12 +22,19 @@ class OriginIpErrorResponseTest extends TestCase
 
     public function test_card_submission_does_not_return_infrastructure_exception_details(): void
     {
+        config()->set('services.recaptcha.secret', 'test-captcha-secret');
+        config()->set('cors.static_allowed_origins', ['https://123nick.com']);
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://www.google.com/recaptcha/api/siteverify' => Http::response(['success' => true, 'hostname' => '123nick.com']),
+        ]);
         CardType::create(['telco' => 'viettel', 'discount_rate' => 20, 'status' => true]);
         Passport::actingAs(User::factory()->create(), ['balance:deposit']);
         $this->mock(CardRechargeService::class)->shouldReceive('submit')->once()
             ->andThrow(new \RuntimeException('Connection failed at 203.0.113.42:3306 /srv/private'));
 
         $response = $this->postJson('/api/recharge/card', [
+            'captcha' => 'valid-token',
             'telco' => 'VIETTEL', 'amount' => 100000,
             'card_code' => 'TESTCARD123', 'card_serial' => 'TESTSERIAL123',
         ])->assertStatus(503)->assertJsonPath('success', false);

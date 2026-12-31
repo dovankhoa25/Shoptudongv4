@@ -29,3 +29,6 @@
 
 0.2.7
 - đăng acc tự động
+
+0.2.7.1
+- update captcha nạp thẻ

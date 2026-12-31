@@ -36,6 +36,7 @@ use App\Http\Controllers\ChatController;
 use App\Http\Controllers\ChatRealtimeChannelController;
 use App\Http\Middleware\EnsureSsoAdmin;
 use App\Http\Middleware\LogCardPartnerCallbackAttempt;
+use App\Http\Middleware\VerifyRecaptcha;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\Route;
@@ -254,16 +255,14 @@ Route::middleware(['auth:api', 'unlocked.user', 'throttle:authenticated-api'])->
             ->name('sessions.destroy');
     });
 
-    Route::post('/recharge/card', [RechargeController::class, 'store'])
-        ->middleware([
-            CheckToken::using('balance:deposit'),
-            'throttle:balance-deposit',
-        ]);
-    Route::post('/charge', [RechargeController::class, 'store'])
-        ->middleware([
-            CheckToken::using('balance:deposit'),
-            'throttle:balance-deposit',
-        ]);
+    Route::middleware([
+        CheckToken::using('balance:deposit'),
+        'throttle:balance-deposit',
+        VerifyRecaptcha::class,
+    ])->group(function (): void {
+        Route::post('/recharge/card', [RechargeController::class, 'store']);
+        Route::post('/charge', [RechargeController::class, 'store']);
+    });
 
     Route::get('/carot/recharges', [CarotRechargeController::class, 'index'])->middleware(CheckToken::using('profile:read'));
     Route::post('/carot/recharges', [CarotRechargeController::class, 'store'])->middleware(CheckToken::using('profile:write'));

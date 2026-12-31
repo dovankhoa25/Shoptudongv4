@@ -105,7 +105,7 @@ class AppServiceProvider extends ServiceProvider
             $group = $request->isMethod('GET') ? 'read' : 'write';
             return Limit::perMinute(60)->by('authenticated-api:'.$group.':'.($request->user()?->id ?? $request->ip()));
         });
-        RateLimiter::for('balance-deposit', fn (Request $request) => Limit::perMinute(100)
+        RateLimiter::for('balance-deposit', fn (Request $request) => Limit::perMinute(5)
             ->by('balance-deposit:'.($request->user()?->id ?? $request->ip()))
         );
         RateLimiter::for('card-callback', fn (Request $request) => Limit::perMinute(30)
