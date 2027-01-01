@@ -289,6 +289,22 @@ class CarotSuccessBatchTest extends TestCase
             ->assertConflict()->assertJsonPath('code', 'order_resolved')->assertJsonPath('data.status', 'failed');
     }
 
+    public function test_signed_worker_can_move_past_a_full_page_under_review(): void
+    {
+        $first = $this->order();
+        $last = $first;
+        for ($i = 1; $i < 100; $i++) {
+            $last = $this->order($first->user);
+        }
+        $next = $this->order();
+        $url = 'pending?limit=100&include_attempts=1&provider_key='.self::PROVIDER.'&after_id=';
+        $this->signed($url.'0')->assertOk()->assertJsonCount(100, 'data')->assertJsonPath('data.99.id', $last->id);
+        $this->signed($url.$last->id)->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $next->id)->assertJsonPath('attempts.0.id', $next->id);
+        $this->signed($url.'-1')->assertUnprocessable();
+        $this->signed('pending?limit=1&after_id='.$last->id)->assertOk()->assertJsonPath('data.0.id', $first->id);
+    }
+
     public function test_pending_attempts_are_scoped_safe_and_read_in_one_query(): void
     {
         $order = $this->order();

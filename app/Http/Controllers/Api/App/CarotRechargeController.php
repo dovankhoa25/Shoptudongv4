@@ -36,6 +36,7 @@ class CarotRechargeController extends Controller
         $withAttempts = $v3 && $request->boolean('include_attempts') && $request->filled('provider_key');
         $watch = $request->validate([
             ...($withAttempts ? ['provider_key' => ['required', 'string', 'size:64']] : []),
+            ...($withAttempts ? ['after_id' => ['sometimes', 'integer', 'min:0']] : []),
             'watch_ids' => ['sometimes', 'array', 'list', 'max:100'],
             'watch_ids.*' => ['required', 'integer', 'min:1', 'distinct'],
         ]);
@@ -48,7 +49,11 @@ class CarotRechargeController extends Controller
                 'id', 'transaction_code', 'provider_topup_id', 'provider_balance_after', 'charge_amount',
                 'account_name', 'server_id', 'amount', 'carot', 'status', 'processed_at', 'created_at', 'updated_at',
             ])->selectRaw('NULL as message, NULL as api_response'))
-            ->oldest()
+            // A full page of held orders must not hide new payments. Older clients
+            // keep their original ordering and never see a different API shape.
+            ->when(isset($watch['after_id']),
+                fn ($query) => $query->where('id', '>', (int) $watch['after_id']),
+                fn ($query) => $query->oldest())
             ->orderBy('id')
             ->limit($limit)
             ->get();
